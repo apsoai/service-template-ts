@@ -58,8 +58,11 @@ jobs:
     - name: Build
       run: npm run build
 
-    - name: '[57.2][57.3] Build layout'
-      run: test -f dist/main.js && test ! -e dist/src && test ! -e dist/test && test -z "$(find dist -name '*spec.js')"
+    - name: '[57.2] Build keeps main.js at the top of dist'
+      run: test -f dist/main.js && test ! -e dist/src
+
+    - name: '[57.3] Build output contains no test files'
+      run: test ! -e dist/test && test -z "$(find dist -name '*spec.js')"
 
     - name: Run tests
       run: npm run test
