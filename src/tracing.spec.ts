@@ -4,7 +4,14 @@ import { api, core, tracing } from '@opentelemetry/sdk-node';
 import { registerInstrumentations } from '@opentelemetry/instrumentation';
 import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
 import { JsonTraceSerializer } from '@opentelemetry/otlp-transformer';
-import { QueryFailedError } from 'typeorm';
+import {
+  EntityNotFoundError,
+  EntityPropertyNotFoundError,
+  QueryFailedError,
+  TypeORMError,
+} from 'typeorm';
+import * as typeorm from 'typeorm';
+import { DatabaseError as PgDatabaseError } from 'pg';
 import { isSqlCaptureEnabled, wrapTraceExporter } from './tracing';
 
 const { SpanStatusCode } = api;
@@ -202,9 +209,10 @@ describe('tracing SQL statement redaction', () => {
     expect(synthSpans[0].attributes['db.system.name']).toBe('postgresql');
 
     for (const span of exported) {
-      expect(span.attributes).not.toHaveProperty('db.statement');
-      expect(span.attributes).not.toHaveProperty('db.query.text');
-      expect(span.attributes).not.toHaveProperty('db.postgresql.values');
+      expect(span.attributes).not.toHaveProperty(['db.statement']);
+      expect(span.attributes).not.toHaveProperty(['db.query.text']);
+      expect(span.attributes).not.toHaveProperty(['db.postgresql.values']);
+      expect(span.attributes).not.toHaveProperty(['db.postgresql.plan']);
       const paramKeys = Object.keys(span.attributes).filter((k) =>
         k.startsWith('db.query.parameter.'),
       );
@@ -332,8 +340,8 @@ describe('tracing SQL statement redaction', () => {
       for (const ev of span.events) {
         if (ev.name === 'exception') {
           expect(ev.attributes?.['exception.type']).toBeDefined();
-          expect(ev.attributes).not.toHaveProperty('exception.message');
-          expect(ev.attributes).not.toHaveProperty('exception.stacktrace');
+          expect(ev.attributes).not.toHaveProperty(['exception.message']);
+          expect(ev.attributes).not.toHaveProperty(['exception.stacktrace']);
         }
       }
     }
@@ -409,8 +417,8 @@ describe('tracing SQL statement redaction', () => {
       const exported = mem.getFinishedSpans();
       expect(exported).toHaveLength(2);
       for (const span of exported) {
-        expect(span.attributes).not.toHaveProperty('db.statement');
-        expect(span.attributes).not.toHaveProperty('db.query.text');
+        expect(span.attributes).not.toHaveProperty(['db.statement']);
+        expect(span.attributes).not.toHaveProperty(['db.query.text']);
       }
     },
   );
@@ -504,7 +512,7 @@ describe('tracing SQL statement redaction', () => {
     });
 
     expect(receivedSpans).toHaveLength(2);
-    expect(receivedSpans[0].attributes).not.toHaveProperty('db.query.text');
+    expect(receivedSpans[0].attributes).not.toHaveProperty(['db.query.text']);
     expect(receivedSpans[0].status.message).toBeUndefined();
     expect(receivedSpans[1].attributes['http.route']).toBe('/health');
 
@@ -601,7 +609,7 @@ describe('tracing SQL statement redaction', () => {
     sdkConfig.traceExporter.export([dbSpan], jest.fn());
     expect(mockOtlpInstance.export).toHaveBeenCalledTimes(1);
     const forwardedSpan = mockOtlpInstance.export.mock.calls[0][0][0];
-    expect(forwardedSpan.attributes).not.toHaveProperty('db.statement');
+    expect(forwardedSpan.attributes).not.toHaveProperty(['db.statement']);
 
     expect(autoInstCalls).toHaveLength(1);
     expect(autoInstCalls[0]['@opentelemetry/instrumentation-pg']).toEqual({
@@ -639,12 +647,12 @@ describe('tracing SQL statement redaction', () => {
       expect(exported[0].events[0].attributes?.['exception.type']).toBe(
         '23505',
       );
-      expect(exported[0].events[0].attributes).not.toHaveProperty(
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
         'exception.message',
-      );
-      expect(exported[0].events[0].attributes).not.toHaveProperty(
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
         'exception.stacktrace',
-      );
+      ]);
       expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
 
       await provider.shutdown();
@@ -685,6 +693,339 @@ describe('tracing SQL statement redaction', () => {
       expect(received).toHaveLength(1);
       expect(received[0].name).toBe('pg.query:QUERY appdb');
       expect(received[0].status.message).toBeUndefined();
+    });
+
+    it('strips propagated TypeORM EntityNotFoundError and EntityPropertyNotFoundError details on NestJS spans', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const tracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      const enf = new EntityNotFoundError('User', {
+        where: { email: 'alice@example.com' },
+      });
+      const s1 = tracer.startSpan('UsersController.findOne', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s1.setStatus({ code: SpanStatusCode.ERROR, message: enf.message });
+      s1.recordException(enf);
+      s1.end();
+
+      const epnf = new EntityPropertyNotFoundError('alice@example.com', {
+        name: 'User',
+      } as never);
+      const s2 = tracer.startSpan('UsersController.search', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s2.setStatus({ code: SpanStatusCode.ERROR, message: epnf.message });
+      s2.recordException(epnf);
+      s2.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes?.['exception.type']).toBe(
+        'EntityNotFoundError',
+      );
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      expect(exported[1].status.message).toBeUndefined();
+      expect(exported[1].events[0].attributes?.['exception.type']).toBe(
+        'EntityPropertyNotFoundError',
+      );
+      expect(exported[1].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[1].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('redacts every TypeORMError subclass exported by typeorm', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const tracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      const typeormErrorClasses = Object.entries(typeorm).filter(
+        ([key, val]) =>
+          key.endsWith('Error') &&
+          typeof val === 'function' &&
+          (val === TypeORMError || val.prototype instanceof TypeORMError),
+      );
+      expect(typeormErrorClasses.length).toBeGreaterThanOrEqual(60);
+
+      for (const [name] of typeormErrorClasses) {
+        const span = tracer.startSpan(`Handler.${name}`, {
+          attributes: { component: '@nestjs/core' },
+        });
+        const err = new Error('secret alice@example.com');
+        err.name = name;
+        span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+        span.recordException(err);
+        span.end();
+      }
+
+      await provider.forceFlush();
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(typeormErrorClasses.length);
+      for (const span of exported) {
+        expect(span.status.message).toBeUndefined();
+        expect(span.events[0].attributes).not.toHaveProperty([
+          'exception.message',
+        ]);
+        expect(span.events[0].attributes).not.toHaveProperty([
+          'exception.stacktrace',
+        ]);
+      }
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('strips propagated native pg DatabaseError with SQLSTATE code or lowercase error name', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const tracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      const pgErrWithCode = new PgDatabaseError(
+        'invalid input syntax for type uuid: "alice@example.com"',
+        42,
+        'error',
+      );
+      pgErrWithCode.code = '22P02';
+      const s1 = tracer.startSpan('UsersController.getById', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s1.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: pgErrWithCode.message,
+      });
+      s1.recordException(pgErrWithCode);
+      s1.end();
+
+      const pgErrNoCode = new PgDatabaseError(
+        'received invalid response for alice@example.com',
+        12,
+        'error',
+      );
+      const s2 = tracer.startSpan('UsersController.raw', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s2.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: pgErrNoCode.message,
+      });
+      s2.recordException(pgErrNoCode);
+      s2.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes?.['exception.type']).toBe(
+        '22P02',
+      );
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      expect(exported[1].status.message).toBeUndefined();
+      expect(exported[1].events[0].attributes?.['exception.type']).toBe(
+        'error',
+      );
+      expect(exported[1].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[1].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('strips numeric SQL literals from pg span names and strips unsafe db.postgresql.plan', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+
+      await runWithPgInstrumentation(provider, async (createClient) => {
+        const client = createClient();
+        await client.query('SELECT-314159265::bigint');
+        await client.query({
+          name: "SELECT('alice@example.com')",
+          text: "SELECT('alice@example.com')",
+        });
+      });
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+
+      expect(exported[0].name).toBe('pg.query:SELECT appdb');
+      expect(exported[0].attributes).not.toHaveProperty(['db.statement']);
+
+      expect(exported[1].name).toBe('pg.query:SELECT appdb');
+      expect(exported[1].attributes).not.toHaveProperty(['db.statement']);
+      expect(exported[1].attributes).not.toHaveProperty(['db.postgresql.plan']);
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('314159265');
+      expect(otlpJson).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('strips propagated DB error status when OTEL_SPAN_EVENT_COUNT_LIMIT=0 drops exception events', async () => {
+      process.env.OTEL_SPAN_EVENT_COUNT_LIMIT = '0';
+      const { mem, provider } = setupWrappedPipeline();
+      const tracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      const qfe = new QueryFailedError(
+        'INSERT INTO users ...',
+        ['alice@example.com'],
+        new Error('custom failure for alice@example.com'),
+      );
+      const span = tracer.startSpan('UsersController.create', {
+        attributes: { component: '@nestjs/core' },
+      });
+      span.recordException(qfe);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: qfe.message });
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].events).toEqual([]);
+      expect(exported[0].droppedEventsCount).toBe(1);
+      expect(exported[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+
+      await provider.shutdown();
+    });
+
+    it('preserves unrelated non-DB errors whose messages mention DatabaseError or carry Node errno codes', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const tracer = provider.getTracer('http-test');
+
+      const mentionErr = new Error('Unknown option DatabaseError');
+      const s1 = tracer.startSpan('GET /api/config', {
+        attributes: {
+          'http.route': '/api/config',
+          'http.error_name': 'Error',
+          'http.error_message': mentionErr.message,
+        },
+      });
+      s1.setStatus({ code: SpanStatusCode.ERROR, message: mentionErr.message });
+      s1.recordException(mentionErr);
+      s1.end();
+
+      const errnoErr = Object.assign(new Error('socket closed'), {
+        code: 'EPIPE',
+      });
+      const s2 = tracer.startSpan('GET /api/stream', {
+        attributes: { 'http.route': '/api/stream' },
+      });
+      s2.setStatus({ code: SpanStatusCode.ERROR, message: errnoErr.message });
+      s2.recordException(errnoErr);
+      s2.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+
+      expect(exported[0].status.message).toBe('Unknown option DatabaseError');
+      expect(exported[0].attributes['http.error_message']).toBe(
+        'Unknown option DatabaseError',
+      );
+      expect(exported[0].events[0].attributes?.['exception.message']).toBe(
+        'Unknown option DatabaseError',
+      );
+      expect(
+        exported[0].events[0].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+
+      expect(exported[1].status.message).toBe('socket closed');
+      expect(exported[1].events[0].attributes?.['exception.type']).toBe(
+        'EPIPE',
+      );
+      expect(exported[1].events[0].attributes?.['exception.message']).toBe(
+        'socket closed',
+      );
+
+      await provider.shutdown();
+    });
+
+    it('strips http.error_message on HTTP spans recording a propagated DB error', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const tracer = provider.getTracer('@opentelemetry/instrumentation-http');
+
+      const qfe = new QueryFailedError(
+        'INSERT INTO users ...',
+        ['alice@example.com'],
+        new Error('Key (email)=(alice@example.com) already exists'),
+      );
+      const span = tracer.startSpan('POST /api/users', {
+        attributes: {
+          'http.route': '/api/users',
+          'http.error_name': qfe.name,
+          'http.error_message': qfe.message,
+        },
+      });
+      span.setStatus({ code: SpanStatusCode.ERROR, message: qfe.message });
+      span.recordException(qfe);
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].attributes).not.toHaveProperty(['http.error_message']);
+      expect(exported[0].attributes['http.error_name']).toBe(
+        'QueryFailedError',
+      );
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+
+      await provider.shutdown();
+    });
+
+    it('never records db.postgresql.values on parameterized pg queries even when APSO_TRACE_SQL is true', async () => {
+      process.env.APSO_TRACE_SQL = 'true';
+      const { mem, provider } = setupWrappedPipeline();
+
+      await runWithPgInstrumentation(provider, async (createClient) => {
+        const client = createClient();
+        await client.query('SELECT * FROM users WHERE email = $1', [
+          'alice@example.com',
+        ]);
+      });
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].attributes['db.statement']).toBe(
+        'SELECT * FROM users WHERE email = $1',
+      );
+      expect(exported[0].attributes).not.toHaveProperty([
+        'db.postgresql.values',
+      ]);
+      await provider.shutdown();
     });
   });
 });

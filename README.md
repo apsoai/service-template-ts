@@ -191,13 +191,13 @@ You should see `[otel] tracing enabled (...)` on startup, and traces begin flowi
 | `OTEL_SERVICE_NAME` | `service.name` reported on every trace. | falls back to `APP_NAME`, then the package name |
 | `APSO_TELEMETRY` | Set to `off` to disable tracing no matter what else is set. | unset |
 | `OTEL_ENABLED` | Force-enable (`true`/`1`/`yes`) or force-disable (`false`/`0`/`no`), overriding endpoint detection. | unset |
-| `APSO_TRACE_SQL` | Set to `true`/`1`/`yes` to record SQL statement text, bound query parameters, and database error details on exported spans (local debugging only). | unset (stripped before export) |
+| `APSO_TRACE_SQL` | Set to `true`/`1`/`yes` to keep SQL statement text, prepared statement names, and database error details on exported spans instead of stripping them (local debugging only; `pg` bound parameter values remain disabled via `enhancedDatabaseReporting: false`). | unset (stripped before export) |
 
 Standard `OTEL_*` environment variables (headers, resource attributes, sampling) are honored by the OpenTelemetry SDK as well.
 
 ### How it is wired
 
-`src/tracing.ts` builds a `NodeSDK` with `getNodeAutoInstrumentations()` (HTTP, NestJS, `pg`, TypeORM, and more) and an OTLP HTTP trace exporter wrapped with `wrapTraceExporter`. It is imported as the very first line of `src/main.ts` and `src/lambda.ts` so instrumentation loads before the libraries it patches. By default, SQL statement text, bound query parameters, and database error details are stripped before export (and `@opentelemetry/instrumentation-pg` is configured with `enhancedDatabaseReporting: false`) unless `APSO_TRACE_SQL` is enabled for local debugging. The SDK is flushed on `SIGTERM`/`SIGINT` so in-flight spans are exported before the process exits.
+`src/tracing.ts` builds a `NodeSDK` with `getNodeAutoInstrumentations()` (HTTP, NestJS, `pg`, TypeORM, and more) and an OTLP HTTP trace exporter wrapped with `wrapTraceExporter`. It is imported as the very first line of `src/main.ts` and `src/lambda.ts` so instrumentation loads before the libraries it patches. By default, SQL statement text, prepared statement names, bound query parameters, and database error details are stripped before export unless `APSO_TRACE_SQL` is enabled for local debugging, and `@opentelemetry/instrumentation-pg` is always configured with `enhancedDatabaseReporting: false` so bound PostgreSQL parameter values are never collected. The SDK is flushed on `SIGTERM`/`SIGINT` so in-flight spans are exported before the process exits.
 
 ## Contributing
 

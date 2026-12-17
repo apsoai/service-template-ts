@@ -43,14 +43,102 @@ const STRIPPED_DB_ATTRIBUTES = new Set([
   'db.statement',
   'db.query.text',
   'db.postgresql.values',
+  'db.postgresql.plan',
 ]);
 const DB_QUERY_PARAM_PREFIX = 'db.query.parameter.';
 const DB_INSTRUMENTATION_PATTERN =
   /^@opentelemetry\/instrumentation-(pg|knex|mysql2?|mongodb|mongoose|ioredis|redis)/;
-const DB_ERROR_PATTERN =
-  /\b(?:QueryFailedError|TypeORMError|DatabaseError|PgError)\b/;
+const SPAN_STATUS_ERROR: api.SpanStatusCode = 2;
+
+const TYPEORM_ERROR_NAMES = [
+  'AlreadyHasActiveConnectionError',
+  'CannotAttachTreeChildrenEntityError',
+  'CannotConnectAlreadyConnectedError',
+  'CannotCreateEntityIdMapError',
+  'CannotDetermineEntityError',
+  'CannotExecuteNotConnectedError',
+  'CannotGetEntityManagerNotConnectedError',
+  'CannotReflectMethodParameterTypeError',
+  'CircularRelationsError',
+  'ColumnTypeUndefinedError',
+  'ConnectionIsNotSetError',
+  'ConnectionNotFoundError',
+  'CustomRepositoryCannotInheritRepositoryError',
+  'CustomRepositoryDoesNotHaveEntityError',
+  'CustomRepositoryNotFoundError',
+  'DataTypeNotSupportedError',
+  'DriverOptionNotSetError',
+  'DriverPackageNotInstalledError',
+  'EntityMetadataNotFoundError',
+  'EntityNotFoundError',
+  'EntityPropertyNotFoundError',
+  'FindRelationsNotFoundError',
+  'ForbiddenTransactionModeOverrideError',
+  'InitializedRelationError',
+  'InsertValuesMissingError',
+  'LimitOnUpdateNotSupportedError',
+  'LockNotSupportedOnGivenDriverError',
+  'MetadataAlreadyExistsError',
+  'MetadataWithSuchNameAlreadyExistsError',
+  'MissingDeleteDateColumnError',
+  'MissingDriverError',
+  'MissingJoinColumnError',
+  'MissingJoinTableError',
+  'MissingPrimaryColumnError',
+  'MustBeEntityError',
+  'NestedSetMultipleRootError',
+  'NoConnectionForRepositoryError',
+  'NoConnectionOptionError',
+  'NoNeedToReleaseEntityManagerError',
+  'NoVersionOrUpdateDateColumnError',
+  'OffsetWithoutLimitNotSupportedError',
+  'OptimisticLockCanNotBeUsedError',
+  'OptimisticLockVersionMismatchError',
+  'PersistedEntityNotFoundError',
+  'PessimisticLockTransactionRequiredError',
+  'PrimaryColumnCannotBeNullableError',
+  'QueryFailedError',
+  'QueryRunnerAlreadyReleasedError',
+  'QueryRunnerProviderAlreadyReleasedError',
+  'RepositoryNotTreeError',
+  'ReturningStatementNotSupportedError',
+  'SubjectRemovedAndUpdatedError',
+  'SubjectWithoutIdentifierError',
+  'TransactionAlreadyStartedError',
+  'TransactionNotStartedError',
+  'TreeRepositoryNotSupportedError',
+  'TypeORMError',
+  'UpdateValuesMissingError',
+  'UsingJoinColumnIsNotAllowedError',
+  'UsingJoinColumnOnlyOnOneSideAllowedError',
+  'UsingJoinTableIsNotAllowedError',
+  'UsingJoinTableOnlyOnOneSideAllowedError',
+] as const;
+
+const DB_ERROR_NAMES = new Set<string>([
+  ...TYPEORM_ERROR_NAMES,
+  'DatabaseError',
+  'PgError',
+]);
+
+// PostgreSQL SQLSTATE 5-char codes (00..72, F0, HV, P0, XX); excludes Node errno codes like EPIPE/EPERM.
+const PG_SQLSTATE_PATTERN =
+  /^(?:0[012389ABFLOPZ]|2[0-8BDF]|3[489BDF]|4[024]|5[34578]|72|F0|HV|P0|XX)[0-9A-Z]{3}$/;
+
+// Explicit DB error message prefixes/phrases used when event metadata is absent.
+const DB_ERROR_MESSAGE_PATTERNS = [
+  /^(?:QueryFailedError|TypeORMError|EntityNotFoundError|EntityPropertyNotFoundError|DatabaseError|PgError):/,
+  /^Could not find any entity of type "[^"]+" matching:/,
+  /\bKey \([^)]+\)=\([^)]*\) (?:already exists|is not present in table)\b/,
+  /\bduplicate key value violates unique constraint\b/i,
+  /\bviolates (?:foreign key|unique|not-null|check|exclusion) constraint\b/i,
+  /\binvalid input syntax for (?:type )?[a-z]+\b/i,
+];
+
 const PG_QUERY_PREFIX = 'pg.query:';
-const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_.:-]+$/;
+const SAFE_SPAN_TOKEN_PATTERN = /^[A-Za-z][A-Za-z_]*$/;
+const SAFE_DB_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
+const SAFE_FALLBACK_DB_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 
 function isTruthyFlag(value: string | undefined): boolean {
   const normalized = (value || '').trim().toLowerCase();
@@ -66,17 +154,22 @@ export function isSqlCaptureEnabled(): boolean {
   return isTruthyFlag(process.env.APSO_TRACE_SQL);
 }
 
-function isSensitiveDbAttribute(key: string): boolean {
+function isSensitiveAttribute(key: string, stripErrors: boolean): boolean {
   return (
-    STRIPPED_DB_ATTRIBUTES.has(key) || key.startsWith(DB_QUERY_PARAM_PREFIX)
+    STRIPPED_DB_ATTRIBUTES.has(key) ||
+    key.startsWith(DB_QUERY_PARAM_PREFIX) ||
+    (stripErrors && key === 'http.error_message')
   );
 }
 
-function redactAttributes(attributes: Attributes): Attributes {
+function redactAttributes(
+  attributes: Attributes,
+  stripErrors: boolean,
+): Attributes {
   let changed = false;
   const cleaned: Attributes = {};
   for (const key of Object.keys(attributes)) {
-    if (isSensitiveDbAttribute(key)) {
+    if (isSensitiveAttribute(key, stripErrors)) {
       changed = true;
       continue;
     }
@@ -97,24 +190,79 @@ function isDatabaseSpan(span: ReadableSpan): boolean {
   return DB_INSTRUMENTATION_PATTERN.test(scopeName);
 }
 
+function isDbErrorTypeName(rawType: string): boolean {
+  const trimmed = rawType.trim();
+  if (!trimmed) return false;
+  // pg-protocol and PGlite DatabaseError set Error.name to lowercase 'error'.
+  if (trimmed === 'error') return true;
+  if (PG_SQLSTATE_PATTERN.test(trimmed)) return true;
+  const baseName = trimmed.includes('.')
+    ? trimmed.slice(trimmed.lastIndexOf('.') + 1)
+    : trimmed;
+  return DB_ERROR_NAMES.has(trimmed) || DB_ERROR_NAMES.has(baseName);
+}
+
+function extractErrorNameFromStack(stack: string): string | undefined {
+  const firstLine = stack.split(/\r?\n/, 1)[0]?.trim();
+  if (!firstLine) return undefined;
+  const colonIdx = firstLine.indexOf(':');
+  const candidate = (
+    colonIdx === -1 ? firstLine : firstLine.slice(0, colonIdx)
+  ).trim();
+  return /^[A-Za-z0-9_.$]+$/.test(candidate) ? candidate : undefined;
+}
+
+function isDbErrorMessage(message: unknown): boolean {
+  if (typeof message !== 'string' || message.length === 0) return false;
+  return DB_ERROR_MESSAGE_PATTERNS.some((pattern) => pattern.test(message));
+}
+
 function isDbErrorEvent(event: TimedEvent): boolean {
   if (event.name !== 'exception' || !event.attributes) return false;
   const rawType = event.attributes['exception.type'];
-  if (typeof rawType === 'string' && DB_ERROR_PATTERN.test(rawType)) {
+  if (typeof rawType === 'string' && isDbErrorTypeName(rawType)) {
     return true;
   }
   const rawStack = event.attributes['exception.stacktrace'];
   if (typeof rawStack === 'string') {
-    const firstLine = rawStack.split(/\r?\n/, 1)[0];
-    if (DB_ERROR_PATTERN.test(firstLine)) {
+    const stackErrorName = extractErrorNameFromStack(rawStack);
+    if (stackErrorName && isDbErrorTypeName(stackErrorName)) {
       return true;
     }
+  }
+  if (isDbErrorMessage(event.attributes['exception.message'])) {
+    return true;
   }
   return false;
 }
 
 function hasPropagatedDbError(span: ReadableSpan): boolean {
-  return span.events.some(isDbErrorEvent);
+  if (span.events.some(isDbErrorEvent)) {
+    return true;
+  }
+  const rawErrorType =
+    span.attributes['http.error_name'] ??
+    span.attributes['error.type'] ??
+    span.attributes['exception.type'];
+  if (typeof rawErrorType === 'string' && isDbErrorTypeName(rawErrorType)) {
+    return true;
+  }
+  if (
+    isDbErrorMessage(span.status.message) ||
+    isDbErrorMessage(span.attributes['http.error_message'])
+  ) {
+    return true;
+  }
+  // Fail closed when SDK event limits dropped exception events on an error span,
+  // because dropped event metadata may have identified a database error.
+  if (
+    (span.droppedEventsCount ?? 0) > 0 &&
+    (span.status.code === SPAN_STATUS_ERROR ||
+      typeof span.attributes['http.error_message'] === 'string')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function redactStatus(status: SpanStatus): SpanStatus {
@@ -148,7 +296,7 @@ function splitPgQueryName(
   const rawDbName = attributes['db.name'] ?? attributes['db.namespace'];
   if (typeof rawDbName === 'string' && rawDbName.length > 0) {
     const suffix = ` ${rawDbName}`;
-    if (rest.endsWith(suffix) && SAFE_TOKEN_PATTERN.test(rawDbName)) {
+    if (rest.endsWith(suffix) && SAFE_DB_NAME_PATTERN.test(rawDbName)) {
       return {
         token: rest.slice(0, rest.length - suffix.length),
         dbSuffix: suffix,
@@ -159,7 +307,7 @@ function splitPgQueryName(
   const lastSpace = rest.lastIndexOf(' ');
   if (lastSpace !== -1) {
     const candidateDb = rest.slice(lastSpace + 1);
-    if (SAFE_TOKEN_PATTERN.test(candidateDb)) {
+    if (SAFE_FALLBACK_DB_NAME_PATTERN.test(candidateDb)) {
       return {
         token: rest.slice(0, lastSpace),
         dbSuffix: ` ${candidateDb}`,
@@ -173,7 +321,7 @@ function sanitizeDbSpanName(span: ReadableSpan): string {
   if (!span.name.startsWith(PG_QUERY_PREFIX)) return span.name;
   const rest = span.name.slice(PG_QUERY_PREFIX.length);
   const { token, dbSuffix } = splitPgQueryName(rest, span.attributes);
-  if (SAFE_TOKEN_PATTERN.test(token)) {
+  if (SAFE_SPAN_TOKEN_PATTERN.test(token)) {
     return dbSuffix ? `${PG_QUERY_PREFIX}${token}${dbSuffix}` : span.name;
   }
   const verbMatch = token.match(/^[A-Za-z]+/);
@@ -185,7 +333,7 @@ function redactSpan(span: ReadableSpan): ReadableSpan {
   const isDb = isDatabaseSpan(span);
   const stripErrors = isDb || hasPropagatedDbError(span);
 
-  const nextAttributes = redactAttributes(span.attributes);
+  const nextAttributes = redactAttributes(span.attributes, stripErrors);
   const nextStatus = stripErrors ? redactStatus(span.status) : span.status;
   const nextEvents = stripErrors ? redactEvents(span.events) : span.events;
   const nextName = isDb ? sanitizeDbSpanName(span) : span.name;
@@ -313,7 +461,7 @@ export function startTracing(): void {
       getNodeAutoInstrumentations({
         // Filesystem spans are noisy and rarely useful; disable by default.
         '@opentelemetry/instrumentation-fs': { enabled: false },
-        // Do not record bound query parameter values by default.
+        // Never collect bound query parameter values on pg spans.
         '@opentelemetry/instrumentation-pg': {
           enhancedDatabaseReporting: false,
         },
