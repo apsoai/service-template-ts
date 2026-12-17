@@ -1308,5 +1308,200 @@ describe('tracing SQL statement redaction', () => {
       expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
       await provider.shutdown();
     });
+
+    it('strips propagated DB errors recorded via grpc.error_name and grpc.error_message without an exception event', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const grpcTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-grpc',
+      );
+
+      const qfe = new QueryFailedError(
+        'INSERT INTO users ...',
+        ['alice@example.com'],
+        new Error('Key (email)=(alice@example.com) already exists'),
+      );
+      const span = grpcTracer.startSpan('grpc.users.UsersService/Create', {
+        attributes: {
+          'rpc.system': 'grpc',
+          'grpc.error_name': qfe.name,
+          'grpc.error_message': qfe.message,
+        },
+      });
+      span.setStatus({ code: SpanStatusCode.ERROR, message: qfe.message });
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].attributes).not.toHaveProperty(['grpc.error_message']);
+      expect(exported[0].attributes['grpc.error_name']).toBe(
+        'QueryFailedError',
+      );
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('strips exception.message and exception.stacktrace stored directly in span attributes on DB spans', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const dbTracer = provider.getTracer('synthetic-db');
+      const httpTracer = provider.getTracer('http-test');
+
+      const dbSpan = dbTracer.startSpan('db.query', {
+        attributes: {
+          'db.system': 'postgresql',
+          'exception.type': 'QueryFailedError',
+          'exception.message': 'Key (email)=(alice@example.com) already exists',
+          'exception.stacktrace':
+            'QueryFailedError: Key (email)=(alice@example.com) already exists\n    at QueryRunner.query',
+        },
+      });
+      dbSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'Key (email)=(alice@example.com) already exists',
+      });
+      dbSpan.end();
+
+      const httpSpan = httpTracer.startSpan('GET /api/health', {
+        attributes: {
+          'http.route': '/api/health',
+          'exception.type': 'Error',
+          'exception.message': 'upstream timeout',
+          'exception.stacktrace': 'Error: upstream timeout\n    at handler',
+        },
+      });
+      httpSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'upstream timeout',
+      });
+      httpSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+      expect(exported[0].attributes['exception.type']).toBe('QueryFailedError');
+      expect(exported[0].attributes).not.toHaveProperty(['exception.message']);
+      expect(exported[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+      expect(exported[0].status.message).toBeUndefined();
+
+      expect(exported[1].attributes['exception.message']).toBe(
+        'upstream timeout',
+      );
+      expect(exported[1].attributes['exception.stacktrace']).toBe(
+        'Error: upstream timeout\n    at handler',
+      );
+      expect(exported[1].status.message).toBe('upstream timeout');
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('redacts DB error status even when a subsequent unrelated exception evicts the DB exception event', async () => {
+      process.env.OTEL_SPAN_EVENT_COUNT_LIMIT = '1';
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      const qfe = new QueryFailedError(
+        'INSERT INTO users ...',
+        ['alice@example.com'],
+        new Error('custom db failure for alice@example.com'),
+      );
+      const span = nestTracer.startSpan('UsersController.create', {
+        attributes: { component: '@nestjs/core' },
+      });
+      span.recordException(qfe);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: qfe.message });
+      span.recordException(new Error('cleanup failed'));
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].droppedEventsCount).toBe(1);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events).toHaveLength(1);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('preserves status message on non-DB HTTP spans whose routine non-exception events were dropped', async () => {
+      process.env.OTEL_SPAN_EVENT_COUNT_LIMIT = '1';
+      const { mem, provider } = setupWrappedPipeline();
+      const httpTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-http',
+      );
+
+      const span = httpTracer.startSpan('GET /api/orders', {
+        attributes: { 'http.route': '/api/orders' },
+      });
+      span.addEvent('request');
+      span.addEvent('response');
+      span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'request timed out',
+      });
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].droppedEventsCount).toBe(1);
+      expect(exported[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(exported[0].status.message).toBe('request timed out');
+      await provider.shutdown();
+    });
+
+    it('strips db.mysql.values from MySQL spans', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const mysqlTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-mysql',
+      );
+
+      const span = mysqlTracer.startSpan('SELECT', {
+        attributes: {
+          'db.system': 'mysql',
+          'db.statement': 'SELECT * FROM users WHERE email = ?',
+          'db.mysql.values': ['alice@example.com'],
+        },
+      });
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].attributes).not.toHaveProperty(['db.statement']);
+      expect(exported[0].attributes).not.toHaveProperty(['db.mysql.values']);
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('preserves valid PostgreSQL SQL commands like REASSIGN in pg span names', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+
+      await runWithPgInstrumentation(provider, async (createClient) => {
+        const client = createClient();
+        await client.query('REASSIGN OWNED BY old_user TO new_user');
+      });
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].name).toBe('pg.query:REASSIGN appdb');
+      expect(exported[0].attributes).not.toHaveProperty(['db.statement']);
+      await provider.shutdown();
+    });
   });
 });

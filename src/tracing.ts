@@ -12,8 +12,8 @@
  * Enable it by setting `OTEL_EXPORTER_OTLP_ENDPOINT` (and optionally `OTEL_SERVICE_NAME`).
  * See README "Observability (OpenTelemetry)".
  */
-import { NodeSDK } from '@opentelemetry/sdk-node';
-import type { api, core, tracing } from '@opentelemetry/sdk-node';
+import { NodeSDK, tracing } from '@opentelemetry/sdk-node';
+import type { api, core } from '@opentelemetry/sdk-node';
 import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { Resource } from '@opentelemetry/resources';
@@ -44,11 +44,32 @@ const STRIPPED_DB_ATTRIBUTES = new Set([
   'db.query.text',
   'db.postgresql.values',
   'db.postgresql.plan',
+  'db.mysql.values',
 ]);
 const DB_QUERY_PARAM_PREFIX = 'db.query.parameter.';
 const DB_INSTRUMENTATION_PATTERN =
   /^@opentelemetry\/instrumentation-(pg|knex|mysql2?|mongodb|mongoose|ioredis|redis)/;
-const SPAN_STATUS_ERROR: api.SpanStatusCode = 2;
+
+const ERROR_NAME_ATTRIBUTES = [
+  'http.error_name',
+  'grpc.error_name',
+  'dns.error_name',
+  'error.type',
+  'exception.type',
+] as const;
+
+const ERROR_MESSAGE_ATTRIBUTES = [
+  'http.error_message',
+  'grpc.error_message',
+  'dns.error_message',
+  'exception.message',
+  'error.message',
+] as const;
+
+const STRIPPED_ERROR_ATTRIBUTES = new Set<string>([
+  ...ERROR_MESSAGE_ATTRIBUTES,
+  'exception.stacktrace',
+]);
 
 const TYPEORM_ERROR_NAMES = [
   'AlreadyHasActiveConnectionError',
@@ -177,7 +198,11 @@ const SAFE_SQL_VERBS = new Set([
   'EXECUTE',
   'EXPLAIN',
   'FETCH',
+  'FLUSH',
   'GRANT',
+  'HANDLER',
+  'HELP',
+  'IMPORT',
   'INSERT',
   'KILL',
   'LISTEN',
@@ -186,16 +211,23 @@ const SAFE_SQL_VERBS = new Set([
   'MERGE',
   'MOVE',
   'NOTIFY',
+  'OPTIMIZE',
   'PING',
+  'PRAGMA',
   'PREPARE',
+  'PURGE',
+  'REASSIGN',
   'REFRESH',
   'REINDEX',
   'RELEASE',
+  'RENAME',
+  'REPAIR',
   'REPLACE',
   'RESET',
   'REVOKE',
   'ROLLBACK',
   'SAVEPOINT',
+  'SECURITY',
   'SELECT',
   'SET',
   'SHOW',
@@ -210,7 +242,33 @@ const SAFE_SQL_VERBS = new Set([
   'VACUUM',
   'VALUES',
   'WITH',
+  'XA',
 ]);
+
+const DB_ERROR_SPANS_KEY = Symbol.for('apso.tracing.dbErrorSpans');
+const SPAN_ADD_EVENT_PATCHED_KEY = Symbol.for('apso.tracing.addEventPatched');
+
+type GlobalWithDbErrorSpans = typeof globalThis & {
+  [DB_ERROR_SPANS_KEY]?: WeakSet<object>;
+};
+
+function getDbErrorSpans(): WeakSet<object> {
+  const g = globalThis as GlobalWithDbErrorSpans;
+  if (!g[DB_ERROR_SPANS_KEY]) {
+    g[DB_ERROR_SPANS_KEY] = new WeakSet<object>();
+  }
+  return g[DB_ERROR_SPANS_KEY];
+}
+
+function isTrackedDbErrorSpan(span: ReadableSpan): boolean {
+  const tracked = getDbErrorSpans();
+  let cur: object | null = span;
+  while (cur && cur !== Object.prototype) {
+    if (tracked.has(cur)) return true;
+    cur = Object.getPrototypeOf(cur) as object | null;
+  }
+  return false;
+}
 
 function isTruthyFlag(value: string | undefined): boolean {
   const normalized = (value || '').trim().toLowerCase();
@@ -230,7 +288,7 @@ function isSensitiveAttribute(key: string, stripErrors: boolean): boolean {
   return (
     STRIPPED_DB_ATTRIBUTES.has(key) ||
     key.startsWith(DB_QUERY_PARAM_PREFIX) ||
-    (stripErrors && key === 'http.error_message')
+    (stripErrors && STRIPPED_ERROR_ATTRIBUTES.has(key))
   );
 }
 
@@ -325,14 +383,13 @@ function isFallbackDbErrorMessage(message: unknown): boolean {
   );
 }
 
-function isDbErrorEvent(event: TimedEvent): boolean {
-  if (event.name !== 'exception' || !event.attributes) return false;
-  const rawType = event.attributes['exception.type'];
+function isDbErrorEventAttributes(attrs: Attributes): boolean {
+  const rawType = attrs['exception.type'];
   const hasType = typeof rawType === 'string' && rawType.trim().length > 0;
   if (hasType && isDbErrorTypeName(rawType)) {
     return true;
   }
-  const rawStack = event.attributes['exception.stacktrace'];
+  const rawStack = attrs['exception.stacktrace'];
   if (typeof rawStack === 'string') {
     const stackErrorName = extractErrorNameFromStack(rawStack);
     if (stackErrorName && isDbErrorTypeName(stackErrorName)) {
@@ -342,7 +399,7 @@ function isDbErrorEvent(event: TimedEvent): boolean {
       return true;
     }
   }
-  const message = event.attributes['exception.message'];
+  const message = attrs['exception.message'];
   if (isUnambiguousDbErrorMessage(message)) {
     return true;
   }
@@ -352,54 +409,114 @@ function isDbErrorEvent(event: TimedEvent): boolean {
   return false;
 }
 
+function isDbErrorEvent(event: TimedEvent): boolean {
+  if (event.name !== 'exception' || !event.attributes) return false;
+  return isDbErrorEventAttributes(event.attributes);
+}
+
 function hasPropagatedDbError(span: ReadableSpan): boolean {
+  if (isTrackedDbErrorSpan(span)) {
+    return true;
+  }
   const exceptionEvents = span.events.filter((e) => e.name === 'exception');
   if (exceptionEvents.some(isDbErrorEvent)) {
     return true;
   }
-  const rawErrorType =
-    span.attributes['http.error_name'] ??
-    span.attributes['error.type'] ??
-    span.attributes['exception.type'];
-  if (typeof rawErrorType === 'string' && isDbErrorTypeName(rawErrorType)) {
-    return true;
+
+  let hasAttrErrorType = false;
+  for (const key of ERROR_NAME_ATTRIBUTES) {
+    const rawErrorType = span.attributes[key];
+    if (typeof rawErrorType === 'string' && rawErrorType.trim().length > 0) {
+      hasAttrErrorType = true;
+      if (isDbErrorTypeName(rawErrorType)) {
+        return true;
+      }
+    }
+  }
+
+  const rawAttrStack = span.attributes['exception.stacktrace'];
+  if (typeof rawAttrStack === 'string') {
+    const stackErrorName = extractErrorNameFromStack(rawAttrStack);
+    if (stackErrorName && isDbErrorTypeName(stackErrorName)) {
+      return true;
+    }
+    if (isTopFrameFromDbDriver(rawAttrStack)) {
+      return true;
+    }
   }
 
   const hasExceptionType =
-    (typeof rawErrorType === 'string' && rawErrorType.trim().length > 0) ||
+    hasAttrErrorType ||
     exceptionEvents.some(
       (e) =>
         typeof e.attributes?.['exception.type'] === 'string' &&
         e.attributes['exception.type'].trim().length > 0,
     );
 
-  if (
-    isUnambiguousDbErrorMessage(span.status.message) ||
-    isUnambiguousDbErrorMessage(span.attributes['http.error_message'])
-  ) {
+  if (isUnambiguousDbErrorMessage(span.status.message)) {
     return true;
   }
-  if (
-    !hasExceptionType &&
-    (isFallbackDbErrorMessage(span.status.message) ||
-      isFallbackDbErrorMessage(span.attributes['http.error_message']))
-  ) {
-    return true;
+  for (const key of ERROR_MESSAGE_ATTRIBUTES) {
+    if (isUnambiguousDbErrorMessage(span.attributes[key])) {
+      return true;
+    }
   }
 
-  // Fail closed only when dropped events could have removed all exception
-  // metadata (no exception event remains and no error type attribute is present).
-  if (
-    (span.droppedEventsCount ?? 0) > 0 &&
-    exceptionEvents.length === 0 &&
-    !hasExceptionType &&
-    (span.status.code === SPAN_STATUS_ERROR ||
-      typeof span.attributes['http.error_message'] === 'string')
-  ) {
-    return true;
+  if (!hasExceptionType) {
+    if (isFallbackDbErrorMessage(span.status.message)) {
+      return true;
+    }
+    for (const key of ERROR_MESSAGE_ATTRIBUTES) {
+      if (isFallbackDbErrorMessage(span.attributes[key])) {
+        return true;
+      }
+    }
   }
   return false;
 }
+
+function installDbErrorEventTracker(): void {
+  const spanProto = tracing?.Span?.prototype as
+    | {
+        addEvent?: (
+          name: string,
+          attributesOrStartTime?: Attributes | api.TimeInput,
+          startTime?: api.TimeInput,
+        ) => unknown;
+        isRecording?: () => boolean;
+        [SPAN_ADD_EVENT_PATCHED_KEY]?: boolean;
+      }
+    | undefined;
+  if (
+    !spanProto ||
+    typeof spanProto.addEvent !== 'function' ||
+    spanProto[SPAN_ADD_EVENT_PATCHED_KEY]
+  ) {
+    return;
+  }
+  const origAddEvent = spanProto.addEvent;
+  spanProto[SPAN_ADD_EVENT_PATCHED_KEY] = true;
+  spanProto.addEvent = function patchedAddEvent(
+    name: string,
+    attributesOrStartTime?: Attributes | api.TimeInput,
+    startTime?: api.TimeInput,
+  ): unknown {
+    if (
+      name === 'exception' &&
+      (!this.isRecording || this.isRecording()) &&
+      attributesOrStartTime &&
+      typeof attributesOrStartTime === 'object' &&
+      !Array.isArray(attributesOrStartTime) &&
+      !(attributesOrStartTime instanceof Date) &&
+      isDbErrorEventAttributes(attributesOrStartTime as Attributes)
+    ) {
+      getDbErrorSpans().add(this);
+    }
+    return origAddEvent.call(this, name, attributesOrStartTime, startTime);
+  };
+}
+
+installDbErrorEventTracker();
 
 function redactStatus(status: SpanStatus): SpanStatus {
   return status.message === undefined ? status : { code: status.code };
@@ -545,6 +662,7 @@ export function wrapTraceExporter(
   if (captureSql) {
     return innerExporter;
   }
+  installDbErrorEventTracker();
   const wrapper: SpanExporter = {
     export(
       spans: ReadableSpan[],
