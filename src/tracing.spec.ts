@@ -1503,5 +1503,112 @@ describe('tracing SQL statement redaction', () => {
       expect(exported[0].attributes).not.toHaveProperty(['db.statement']);
       await provider.shutdown();
     });
+
+    it('strips @apso/crud-typeorm BadRequestException messages wrapping PostgreSQL filter errors', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      const wrappedErr = new Error(
+        'Invalid filter value or operator for the column type: invalid input syntax for type integer: "alice@example.com"',
+      );
+      wrappedErr.name = 'BadRequestException';
+      const span = nestTracer.startSpan('UsersController.getManyBase', {
+        attributes: { component: '@nestjs/core' },
+      });
+      span.setStatus({ code: SpanStatusCode.ERROR, message: wrappedErr.message });
+      span.recordException(wrappedErr);
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes?.['exception.type']).toBe(
+        'BadRequestException',
+      );
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+      await provider.shutdown();
+    });
+
+    it('preserves diagnostics on unrelated HTTP spans when error.type is lowercase error', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const httpTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-http',
+      );
+
+      const err = new Error('upstream timeout');
+      const span = httpTracer.startSpan('GET /api/orders', {
+        attributes: {
+          'http.route': '/api/orders',
+          'error.type': 'error',
+        },
+      });
+      span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+      span.recordException(err);
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].status.message).toBe('upstream timeout');
+      expect(exported[0].events[0].attributes?.['exception.message']).toBe(
+        'upstream timeout',
+      );
+      expect(
+        exported[0].events[0].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+      await provider.shutdown();
+    });
+
+    it('sanitizes dotted numeric SQL literals like SELECT.1234 on non-pg-prefixed DB spans', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const dbTracer = provider.getTracer('synthetic-db');
+
+      const span = dbTracer.startSpan('SELECT.1234', {
+        attributes: {
+          'db.system': 'postgresql',
+          'db.query.text': 'SELECT.1234',
+        },
+      });
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].name).toBe('SELECT');
+      expect(exported[0].attributes).not.toHaveProperty(['db.query.text']);
+      expect(serializeToOtlpJson(exported)).not.toContain('1234');
+      await provider.shutdown();
+    });
+
+    it('preserves leading SQL verb when followed by unary SQL operators like ~ or |/', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+
+      await runWithPgInstrumentation(provider, async (createClient) => {
+        const client = createClient();
+        await client.query('SELECT~42');
+        await client.query('SELECT|/25');
+      });
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+      expect(exported[0].name).toBe('pg.query:SELECT appdb');
+      expect(exported[1].name).toBe('pg.query:SELECT appdb');
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('~42');
+      expect(otlpJson).not.toContain('|/25');
+      await provider.shutdown();
+    });
   });
 });

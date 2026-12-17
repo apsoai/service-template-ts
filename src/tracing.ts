@@ -153,6 +153,7 @@ const UNAMBIGUOUS_DB_ERROR_MESSAGE_PATTERNS = [
   /^(?:QueryFailedError|TypeORMError|EntityNotFoundError|EntityPropertyNotFoundError|DatabaseError|PgError):/,
   /^Could not find any entity of type "[^"]+" matching:/,
   /^Prepared statements must be unique - '.*' was used for a different statement$/,
+  /^Invalid filter value or operator for the column type:/,
 ];
 
 // PostgreSQL constraint error phrases used only when no exception/error type
@@ -169,7 +170,7 @@ const DB_DRIVER_FRAME_PATTERN =
 const PG_QUERY_PREFIX = 'pg.query:';
 const SAFE_DB_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const SAFE_GENERIC_DB_SPAN_NAME_PATTERN =
-  /^[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z][A-Za-z0-9_.]*)*$/;
+  /^[A-Za-z][A-Za-z0-9_]*(?:[.-][A-Za-z_][A-Za-z0-9_]*)*$/;
 const MYSQL_INSTRUMENTATION_PATTERN =
   /^@opentelemetry\/instrumentation-mysql2?$/;
 const MYSQL_DB_SYSTEMS = new Set(['mysql', 'mysql2', 'mariadb']);
@@ -336,11 +337,15 @@ function isMysqlSpan(span: ReadableSpan): boolean {
   );
 }
 
-function isDbErrorTypeName(rawType: string): boolean {
+function isDbErrorTypeName(
+  rawType: string,
+  allowLowercasePgError = false,
+): boolean {
   const trimmed = rawType.trim();
   if (!trimmed) return false;
-  // pg-protocol and PGlite DatabaseError set Error.name to lowercase 'error'.
-  if (trimmed === 'error') return true;
+  // pg-protocol and PGlite DatabaseError set Error.name to lowercase 'error'
+  // on exception events and stack traces, not on generic OTel error.type.
+  if (allowLowercasePgError && trimmed === 'error') return true;
   if (PG_SQLSTATE_PATTERN.test(trimmed)) return true;
   const baseName = trimmed.includes('.')
     ? trimmed.slice(trimmed.lastIndexOf('.') + 1)
@@ -386,13 +391,13 @@ function isFallbackDbErrorMessage(message: unknown): boolean {
 function isDbErrorEventAttributes(attrs: Attributes): boolean {
   const rawType = attrs['exception.type'];
   const hasType = typeof rawType === 'string' && rawType.trim().length > 0;
-  if (hasType && isDbErrorTypeName(rawType)) {
+  if (hasType && isDbErrorTypeName(rawType, true)) {
     return true;
   }
   const rawStack = attrs['exception.stacktrace'];
   if (typeof rawStack === 'string') {
     const stackErrorName = extractErrorNameFromStack(rawStack);
-    if (stackErrorName && isDbErrorTypeName(stackErrorName)) {
+    if (stackErrorName && isDbErrorTypeName(stackErrorName, true)) {
       return true;
     }
     if (isTopFrameFromDbDriver(rawStack)) {
@@ -428,7 +433,8 @@ function hasPropagatedDbError(span: ReadableSpan): boolean {
     const rawErrorType = span.attributes[key];
     if (typeof rawErrorType === 'string' && rawErrorType.trim().length > 0) {
       hasAttrErrorType = true;
-      if (isDbErrorTypeName(rawErrorType)) {
+      const allowLowercasePgError = key !== 'error.type';
+      if (isDbErrorTypeName(rawErrorType, allowLowercasePgError)) {
         return true;
       }
     }
@@ -437,7 +443,7 @@ function hasPropagatedDbError(span: ReadableSpan): boolean {
   const rawAttrStack = span.attributes['exception.stacktrace'];
   if (typeof rawAttrStack === 'string') {
     const stackErrorName = extractErrorNameFromStack(rawAttrStack);
-    if (stackErrorName && isDbErrorTypeName(stackErrorName)) {
+    if (stackErrorName && isDbErrorTypeName(stackErrorName, true)) {
       return true;
     }
     if (isTopFrameFromDbDriver(rawAttrStack)) {
@@ -570,7 +576,9 @@ function splitPgQueryName(
 }
 
 function extractSafeSqlVerb(text: string): string | undefined {
-  const match = text.match(/^\s*([A-Za-z]+)(?:$|[\s(;\-/*+'"])/);
+  const match = text.match(
+    /^\s*([A-Za-z]+)(?:$|[\s(;\-/*+'"~!|&^#%<>=,?[\]{}:@\\]|\.\d)/,
+  );
   if (!match) return undefined;
   const upper = match[1].toUpperCase();
   return SAFE_SQL_VERBS.has(upper) ? upper : undefined;
