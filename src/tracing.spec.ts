@@ -1,0 +1,690 @@
+import Module = require('module');
+import * as path from 'path';
+import { api, core, tracing } from '@opentelemetry/sdk-node';
+import { registerInstrumentations } from '@opentelemetry/instrumentation';
+import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
+import { JsonTraceSerializer } from '@opentelemetry/otlp-transformer';
+import { QueryFailedError } from 'typeorm';
+import { isSqlCaptureEnabled, wrapTraceExporter } from './tracing';
+
+const { SpanStatusCode } = api;
+const { ExportResultCode } = core;
+const { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } =
+  tracing;
+
+type ReadableSpan = tracing.ReadableSpan;
+type SpanExporter = tracing.SpanExporter;
+
+interface StubPgClient {
+  _queryable: boolean;
+  _Promise: PromiseConstructor;
+  _queryQueue: Array<{
+    handleReadyForQuery: (conn: unknown) => void;
+    handleError: (err: Error, conn: unknown) => void;
+  }>;
+  _pulseQueryQueue: () => void;
+  connection: unknown;
+  query: (
+    textOrConfig: string | Record<string, unknown>,
+    values?: unknown[],
+  ) => Promise<unknown>;
+}
+
+function isHrTimeOnOrAfter(a: [number, number], b: [number, number]): boolean {
+  return a[0] > b[0] || (a[0] === b[0] && a[1] >= b[1]);
+}
+
+function isHrTimeNonNegative(t: [number, number]): boolean {
+  return t[0] > 0 || (t[0] === 0 && t[1] >= 0);
+}
+
+function serializeToOtlpJson(spans: ReadableSpan[]): string {
+  const bytes = JsonTraceSerializer.serializeRequest(spans);
+  return Buffer.from(bytes ?? []).toString('utf8');
+}
+
+function setupWrappedPipeline(captureSql?: boolean): {
+  mem: tracing.InMemorySpanExporter;
+  wrapped: SpanExporter;
+  provider: tracing.BasicTracerProvider;
+  rawSpans: ReadableSpan[];
+} {
+  const mem = new InMemorySpanExporter();
+  const rawSpans: ReadableSpan[] = [];
+  const wrapped =
+    captureSql === undefined
+      ? wrapTraceExporter(mem)
+      : wrapTraceExporter(mem, captureSql);
+  const capturingExporter: SpanExporter = {
+    export(spans, cb) {
+      rawSpans.push(...spans);
+      wrapped.export(spans, cb);
+    },
+    shutdown() {
+      return wrapped.shutdown();
+    },
+    forceFlush() {
+      return wrapped.forceFlush ? wrapped.forceFlush() : Promise.resolve();
+    },
+  };
+  const provider = new BasicTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(capturingExporter)],
+  });
+  return { mem, wrapped, provider, rawSpans };
+}
+
+const sharedPgInstrumentation = new PgInstrumentation({
+  enhancedDatabaseReporting: false,
+});
+let sharedPgModule:
+  | { Client: new (opts: Record<string, unknown>) => StubPgClient }
+  | undefined;
+
+function loadPgWithRequireHook(): {
+  Client: new (opts: Record<string, unknown>) => StubPgClient;
+} {
+  const Mod = Module as unknown as {
+    new (id: string): {
+      filename: string;
+      paths: string[];
+      require: (id: string) => unknown;
+    };
+    _nodeModulePaths: (dir: string) => string[];
+  };
+  const loader = new Mod(__filename);
+  loader.filename = __filename;
+  loader.paths = Mod._nodeModulePaths(path.dirname(__filename));
+  return loader.require('pg') as {
+    Client: new (opts: Record<string, unknown>) => StubPgClient;
+  };
+}
+
+async function runWithPgInstrumentation(
+  provider: tracing.BasicTracerProvider,
+  fn: (createClient: (nextError?: Error) => StubPgClient) => Promise<void>,
+): Promise<void> {
+  const unregister = registerInstrumentations({
+    tracerProvider: provider,
+    instrumentations: [sharedPgInstrumentation],
+  });
+  sharedPgInstrumentation.enable();
+  sharedPgInstrumentation.setTracerProvider(provider);
+
+  if (!sharedPgModule) {
+    sharedPgModule = loadPgWithRequireHook();
+  }
+  const ClientCtor = sharedPgModule.Client;
+
+  try {
+    const createClient = (nextError?: Error): StubPgClient => {
+      const client = new ClientCtor({
+        database: 'appdb',
+        host: 'localhost',
+        port: 5432,
+        user: 'apso',
+      });
+      client._queryable = true;
+      client._Promise = Promise;
+      client._pulseQueryQueue = function () {
+        while (this._queryQueue.length > 0) {
+          const q = this._queryQueue.shift();
+          if (!q) continue;
+          process.nextTick(() => {
+            if (nextError) {
+              q.handleError(nextError, this.connection);
+            } else {
+              q.handleReadyForQuery(this.connection);
+            }
+          });
+        }
+      };
+      return client;
+    };
+
+    await fn(createClient);
+    await provider.forceFlush();
+  } finally {
+    unregister();
+  }
+}
+
+describe('tracing SQL statement redaction', () => {
+  const savedEnv = { ...process.env };
+
+  beforeEach(() => {
+    delete process.env.APSO_TRACE_SQL;
+    delete process.env.OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT;
+    delete process.env.OTEL_ENABLED;
+    delete process.env.APSO_TELEMETRY;
+  });
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+  });
+
+  it('[53.1] strips db.statement, db.query.text, and bound parameter attributes from exported database spans by default', async () => {
+    expect(isSqlCaptureEnabled()).toBe(false);
+    const { mem, provider } = setupWrappedPipeline();
+
+    await runWithPgInstrumentation(provider, async (createClient) => {
+      const client = createClient();
+      await client.query(
+        "SELECT * FROM users WHERE email = 'alice@example.com'",
+      );
+      await client.query('SELECT * FROM users WHERE email = $1', [
+        'alice@example.com',
+      ]);
+
+      const synthTracer = provider.getTracer('synthetic-db');
+      const synthSpan = synthTracer.startSpan('db.query', {
+        attributes: {
+          'db.system.name': 'postgresql',
+          'db.query.text':
+            "SELECT * FROM users WHERE email = 'alice@example.com'",
+          'db.postgresql.values': ['alice@example.com'],
+          'db.query.parameter.0': 'alice@example.com',
+        },
+      });
+      synthSpan.end();
+    });
+
+    const exported = mem.getFinishedSpans();
+    expect(exported).toHaveLength(3);
+    const pgSpans = exported.filter(
+      (s) =>
+        s.instrumentationLibrary.name === '@opentelemetry/instrumentation-pg',
+    );
+    const synthSpans = exported.filter(
+      (s) => s.instrumentationLibrary.name === 'synthetic-db',
+    );
+    expect(pgSpans).toHaveLength(2);
+    expect(synthSpans).toHaveLength(1);
+    expect(synthSpans[0].attributes['db.system.name']).toBe('postgresql');
+
+    for (const span of exported) {
+      expect(span.attributes).not.toHaveProperty('db.statement');
+      expect(span.attributes).not.toHaveProperty('db.query.text');
+      expect(span.attributes).not.toHaveProperty('db.postgresql.values');
+      const paramKeys = Object.keys(span.attributes).filter((k) =>
+        k.startsWith('db.query.parameter.'),
+      );
+      expect(paramKeys).toEqual([]);
+    }
+
+    const otlpJson = serializeToOtlpJson(exported);
+    expect(otlpJson).not.toContain('alice@example.com');
+  });
+
+  it('[53.2] keeps database span name, timing, and non-statement attributes when SQL capture is off', async () => {
+    const { mem, provider, rawSpans } = setupWrappedPipeline();
+
+    await runWithPgInstrumentation(provider, async (createClient) => {
+      const client = createClient();
+      await client.query(
+        "SELECT id FROM users WHERE email = 'alice@example.com'",
+      );
+    });
+
+    const exported = mem.getFinishedSpans();
+    expect(exported).toHaveLength(1);
+    expect(rawSpans).toHaveLength(1);
+
+    const span = exported[0];
+    const orig = rawSpans[0];
+    expect(span.name).toBe('pg.query:SELECT appdb');
+    expect(span.attributes['db.system']).toBe('postgresql');
+    expect(span.attributes['db.name']).toBe('appdb');
+    expect(isHrTimeOnOrAfter(span.endTime, span.startTime)).toBe(true);
+    expect(isHrTimeNonNegative(span.duration)).toBe(true);
+    expect(span.startTime).toEqual(orig.startTime);
+    expect(span.endTime).toEqual(orig.endTime);
+    expect(span.duration).toEqual(orig.duration);
+    expect(span.resource).toBe(orig.resource);
+    expect(span.instrumentationLibrary).toEqual(orig.instrumentationLibrary);
+    expect(span.spanContext()).toEqual(orig.spanContext());
+  });
+
+  it('[53.3] strips database error text from DB spans, attribute-limited DB spans, and propagated NestJS DB errors when SQL capture is off', async () => {
+    const mem = new InMemorySpanExporter();
+    const wrapped = wrapTraceExporter(mem);
+
+    // 1. Failing pg Client query
+    const provider1 = new BasicTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(wrapped)],
+    });
+    await runWithPgInstrumentation(provider1, async (createClient) => {
+      const client = createClient(
+        new Error(
+          'duplicate key value violates unique constraint: Key (email)=(alice@example.com) already exists',
+        ),
+      );
+      await expect(
+        client.query('INSERT INTO users (email) VALUES ($1)', [
+          'alice@example.com',
+        ]),
+      ).rejects.toThrow();
+    });
+
+    // 2. Failing pg span under OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT=0
+    process.env.OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT = '0';
+    const provider2 = new BasicTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(wrapped)],
+    });
+    await runWithPgInstrumentation(provider2, async (createClient) => {
+      const client = createClient(
+        new Error('Key (email)=(alice@example.com) already exists'),
+      );
+      await expect(
+        client.query('INSERT INTO users (email) VALUES ($1)', [
+          'alice@example.com',
+        ]),
+      ).rejects.toThrow();
+    });
+    delete process.env.OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT;
+
+    // 3. Database span with db.system.name + error status + exception event
+    // 4. NestJS handler span with QueryFailedError
+    const provider3 = new BasicTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(wrapped)],
+    });
+    const dbTracer = provider3.getTracer('synthetic-db');
+    const dbErr = new Error('Key (email)=(alice@example.com) already exists');
+    const dbSpan = dbTracer.startSpan('db.insert', {
+      attributes: { 'db.system.name': 'postgresql' },
+    });
+    dbSpan.setStatus({
+      code: SpanStatusCode.ERROR,
+      message: 'Key (email)=(alice@example.com) already exists',
+    });
+    dbSpan.recordException(dbErr);
+    dbSpan.end();
+
+    const nestTracer = provider3.getTracer(
+      '@opentelemetry/instrumentation-nestjs-core',
+    );
+    const qfe = new QueryFailedError(
+      'INSERT INTO users ...',
+      ['alice@example.com'],
+      new Error('Key (email)=(alice@example.com) already exists'),
+    );
+    const nestSpan = nestTracer.startSpan('UsersController.create', {
+      attributes: { component: '@nestjs/core' },
+    });
+    nestSpan.setStatus({ code: SpanStatusCode.ERROR, message: qfe.message });
+    nestSpan.recordException(qfe);
+    nestSpan.end();
+
+    await provider3.forceFlush();
+
+    const exported = mem.getFinishedSpans();
+    expect(exported).toHaveLength(4);
+    expect(exported[1].attributes).toEqual({});
+    expect(exported[1].instrumentationLibrary.name).toBe(
+      '@opentelemetry/instrumentation-pg',
+    );
+    expect(exported[2].events.some((e) => e.name === 'exception')).toBe(true);
+    expect(exported[3].attributes['component']).toBe('@nestjs/core');
+    expect(exported[3].events.some((e) => e.name === 'exception')).toBe(true);
+
+    for (const span of exported) {
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.status.message).toBeUndefined();
+      for (const ev of span.events) {
+        if (ev.name === 'exception') {
+          expect(ev.attributes?.['exception.type']).toBeDefined();
+          expect(ev.attributes).not.toHaveProperty('exception.message');
+          expect(ev.attributes).not.toHaveProperty('exception.stacktrace');
+        }
+      }
+    }
+
+    const otlpJson = serializeToOtlpJson(exported);
+    expect(otlpJson).not.toContain('alice@example.com');
+
+    await provider1.shutdown();
+    await provider2.shutdown();
+    await provider3.shutdown();
+  });
+
+  it('[53.4] preserves SQL statement attributes and DB error details when APSO_TRACE_SQL is true', async () => {
+    process.env.APSO_TRACE_SQL = 'true';
+    expect(isSqlCaptureEnabled()).toBe(true);
+    const { mem, provider } = setupWrappedPipeline();
+
+    await runWithPgInstrumentation(provider, async (createClient) => {
+      const client = createClient();
+      await client.query(
+        "SELECT * FROM users WHERE email = 'alice@example.com'",
+      );
+
+      const tracer = provider.getTracer('synthetic-db');
+      const span = tracer.startSpan('db.query', {
+        attributes: {
+          'db.system.name': 'postgresql',
+          'db.query.text': 'SELECT 1',
+        },
+      });
+      span.setStatus({ code: SpanStatusCode.ERROR, message: 'db error' });
+      span.recordException(new Error('db error'));
+      span.end();
+    });
+
+    const exported = mem.getFinishedSpans();
+    expect(exported).toHaveLength(2);
+    const pgSpan = exported[0];
+    const synthSpan = exported[1];
+    expect(String(pgSpan.attributes['db.statement'])).toContain(
+      'alice@example.com',
+    );
+    expect(synthSpan.attributes['db.query.text']).toBe('SELECT 1');
+    expect(synthSpan.status.message).toBe('db error');
+    expect(synthSpan.events[0].attributes?.['exception.message']).toBe(
+      'db error',
+    );
+  });
+
+  it.each(['false', '0', 'no', '', 'on', 'random'])(
+    '[53.5] keeps SQL statement capture off when APSO_TRACE_SQL is %j',
+    async (val) => {
+      process.env.APSO_TRACE_SQL = val;
+      expect(isSqlCaptureEnabled()).toBe(false);
+      const { mem, provider } = setupWrappedPipeline();
+
+      await runWithPgInstrumentation(provider, async (createClient) => {
+        const client = createClient();
+        await client.query(
+          "SELECT * FROM users WHERE email = 'alice@example.com'",
+        );
+
+        const tracer = provider.getTracer('synthetic-db');
+        const span = tracer.startSpan('db.query', {
+          attributes: {
+            'db.system.name': 'postgresql',
+            'db.query.text': 'SELECT 1',
+          },
+        });
+        span.end();
+      });
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+      for (const span of exported) {
+        expect(span.attributes).not.toHaveProperty('db.statement');
+        expect(span.attributes).not.toHaveProperty('db.query.text');
+      }
+    },
+  );
+
+  it.each(['true', 'TRUE', ' Yes ', 'yes', '1'])(
+    '[53.6] enables SQL statement capture when APSO_TRACE_SQL is %j',
+    async (val) => {
+      process.env.APSO_TRACE_SQL = val;
+      expect(isSqlCaptureEnabled()).toBe(true);
+      const { mem, provider } = setupWrappedPipeline();
+
+      await runWithPgInstrumentation(provider, async (createClient) => {
+        const client = createClient();
+        await client.query(
+          "SELECT * FROM users WHERE email = 'alice@example.com'",
+        );
+      });
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(String(exported[0].attributes['db.statement'])).toContain(
+        'alice@example.com',
+      );
+    },
+  );
+
+  it('[53.7] leaves non-database spans and their non-DB error messages unchanged when SQL capture is off', async () => {
+    const { mem, provider } = setupWrappedPipeline();
+    const tracer = provider.getTracer('http-test');
+    const span = tracer.startSpan('GET /api/users', {
+      attributes: { 'http.route': '/api/users' },
+    });
+    const err = new Error('boom');
+    span.setStatus({ code: SpanStatusCode.ERROR, message: 'boom' });
+    span.recordException(err);
+    span.end();
+
+    await provider.forceFlush();
+
+    const exported = mem.getFinishedSpans();
+    expect(exported).toHaveLength(1);
+    expect(exported[0].attributes['http.route']).toBe('/api/users');
+    expect(exported[0].status.code).toBe(SpanStatusCode.ERROR);
+    expect(exported[0].status.message).toBe('boom');
+    expect(exported[0].events[0].attributes?.['exception.message']).toBe(
+      'boom',
+    );
+    await provider.shutdown();
+  });
+
+  it('[53.8] forwards export results, forceFlush, and shutdown without mutating original spans', async () => {
+    const provider = new BasicTracerProvider();
+    const tracer = provider.getTracer('batch-test');
+
+    const dbSpan = tracer.startSpan('db.query', {
+      attributes: {
+        'db.system.name': 'postgresql',
+        'db.query.text': 'SELECT 1',
+      },
+    });
+    dbSpan.setStatus({ code: SpanStatusCode.ERROR, message: 'db err' });
+    dbSpan.end();
+
+    const httpSpan = tracer.startSpan('GET /health', {
+      attributes: { 'http.route': '/health' },
+    });
+    httpSpan.end();
+
+    let receivedSpans: ReadableSpan[] = [];
+    const innerExporter: SpanExporter = {
+      export(spans, cb) {
+        receivedSpans = spans;
+        cb({
+          code: ExportResultCode.FAILED,
+          error: new Error('collector down'),
+        });
+      },
+      forceFlush: jest.fn().mockRejectedValue(new Error('flush failed')),
+      shutdown: jest.fn().mockRejectedValue(new Error('collector down')),
+    };
+
+    const wrapped = wrapTraceExporter(innerExporter);
+    const callbackResult = await new Promise<core.ExportResult>((resolve) => {
+      wrapped.export(
+        [
+          dbSpan as unknown as ReadableSpan,
+          httpSpan as unknown as ReadableSpan,
+        ],
+        resolve,
+      );
+    });
+
+    expect(receivedSpans).toHaveLength(2);
+    expect(receivedSpans[0].attributes).not.toHaveProperty('db.query.text');
+    expect(receivedSpans[0].status.message).toBeUndefined();
+    expect(receivedSpans[1].attributes['http.route']).toBe('/health');
+
+    expect(
+      (dbSpan as unknown as ReadableSpan).attributes['db.query.text'],
+    ).toBe('SELECT 1');
+    expect((dbSpan as unknown as ReadableSpan).status.message).toBe('db err');
+
+    expect(callbackResult.code).toBe(ExportResultCode.FAILED);
+    expect(callbackResult.error?.message).toBe('collector down');
+
+    await expect(wrapped.forceFlush?.()).rejects.toThrow('flush failed');
+    await expect(wrapped.shutdown()).rejects.toThrow('collector down');
+    await provider.shutdown();
+  });
+
+  it('[53.9] sanitizes unsafe database span names containing inline SQL literals or newlines when SQL capture is off', async () => {
+    const { mem, provider } = setupWrappedPipeline();
+
+    await runWithPgInstrumentation(provider, async (createClient) => {
+      const client = createClient();
+      await client.query("SELECT('alice@example.com')");
+      await client.query(
+        "SELECT\n* FROM users WHERE email = 'alice@example.com'",
+      );
+    });
+
+    const exported = mem.getFinishedSpans();
+    expect(exported).toHaveLength(2);
+    for (const span of exported) {
+      expect(span.name.toLowerCase()).not.toContain('alice@example.com');
+      expect(span.name).toBe('pg.query:SELECT appdb');
+    }
+  });
+
+  it('[53.10] wires wrapTraceExporter and enhancedDatabaseReporting false in startTracing when tracing is enabled', () => {
+    process.env.OTEL_ENABLED = 'true';
+    delete process.env.APSO_TELEMETRY;
+
+    const mockSdkStart = jest.fn();
+    const mockSdkShutdown = jest.fn().mockResolvedValue(undefined);
+    const sdkCtor = jest.fn().mockImplementation(() => ({
+      start: mockSdkStart,
+      shutdown: mockSdkShutdown,
+    }));
+    const mockOtlpInstance = {
+      export: jest.fn((_spans, cb) => cb({ code: ExportResultCode.SUCCESS })),
+      shutdown: jest.fn().mockResolvedValue(undefined),
+      forceFlush: jest.fn().mockResolvedValue(undefined),
+    };
+    const otlpCtor = jest.fn().mockImplementation(() => mockOtlpInstance);
+
+    const autoInstCalls: Array<Record<string, unknown>> = [];
+
+    jest.isolateModules(() => {
+      jest.doMock('@opentelemetry/sdk-node', () => ({
+        NodeSDK: sdkCtor,
+      }));
+      jest.doMock('@opentelemetry/exporter-trace-otlp-http', () => ({
+        OTLPTraceExporter: otlpCtor,
+      }));
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const autoInst = require('@opentelemetry/auto-instrumentations-node');
+      const origGetAuto = autoInst.getNodeAutoInstrumentations;
+      jest
+        .spyOn(autoInst, 'getNodeAutoInstrumentations')
+        .mockImplementation((cfg: unknown) => {
+          autoInstCalls.push(cfg as Record<string, unknown>);
+          return origGetAuto(cfg);
+        });
+
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const tracingMod = require('./tracing');
+      tracingMod.startTracing();
+    });
+
+    expect(otlpCtor).toHaveBeenCalledTimes(1);
+    expect(sdkCtor).toHaveBeenCalledTimes(1);
+    expect(mockSdkStart).toHaveBeenCalledTimes(1);
+
+    const sdkConfig = sdkCtor.mock.calls[0][0];
+    expect(sdkConfig.traceExporter).toBeDefined();
+    expect(sdkConfig.traceExporter).not.toBe(mockOtlpInstance);
+
+    // Verify the traceExporter passed to NodeSDK actually redacts DB spans before forwarding to OTLPTraceExporter
+    const provider = new BasicTracerProvider();
+    const dbSpan = provider.getTracer('test').startSpan('db.query', {
+      attributes: {
+        'db.system': 'postgresql',
+        'db.statement': "SELECT * FROM users WHERE email = 'alice@example.com'",
+      },
+    });
+    dbSpan.end();
+    sdkConfig.traceExporter.export([dbSpan], jest.fn());
+    expect(mockOtlpInstance.export).toHaveBeenCalledTimes(1);
+    const forwardedSpan = mockOtlpInstance.export.mock.calls[0][0][0];
+    expect(forwardedSpan.attributes).not.toHaveProperty('db.statement');
+
+    expect(autoInstCalls).toHaveLength(1);
+    expect(autoInstCalls[0]['@opentelemetry/instrumentation-pg']).toEqual({
+      enhancedDatabaseReporting: false,
+    });
+  });
+
+  describe('additional redaction edge cases', () => {
+    it('strips NestJS QueryFailedError details even when driverError carries SQLSTATE code', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const driverErr = Object.assign(
+        new Error('Key (email)=(alice@example.com) already exists'),
+        { code: '23505' },
+      );
+      const qfe = new QueryFailedError(
+        'INSERT INTO users ...',
+        ['alice@example.com'],
+        driverErr,
+      );
+      const tracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+      const span = tracer.startSpan('UsersController.create', {
+        attributes: { component: '@nestjs/core' },
+      });
+      span.setStatus({ code: SpanStatusCode.ERROR, message: qfe.message });
+      span.recordException(qfe);
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes?.['exception.type']).toBe(
+        '23505',
+      );
+      expect(exported[0].events[0].attributes).not.toHaveProperty(
+        'exception.message',
+      );
+      expect(exported[0].events[0].attributes).not.toHaveProperty(
+        'exception.stacktrace',
+      );
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
+
+      await provider.shutdown();
+    });
+
+    it('detects instrumentationScope DB spans with no attributes and normalizes non-verb pg span names', () => {
+      const received: ReadableSpan[] = [];
+      const inner: SpanExporter = {
+        export(spans, cb) {
+          received.push(...spans);
+          cb({ code: ExportResultCode.SUCCESS });
+        },
+        shutdown: () => Promise.resolve(),
+      };
+      const wrapped = wrapTraceExporter(inner, false);
+      expect(wrapped.forceFlush).toBeUndefined();
+
+      const spanWithScope = {
+        name: "pg.query:('alice@example.com') appdb",
+        kind: api.SpanKind.CLIENT,
+        spanContext: () => ({ traceId: '1', spanId: '2', traceFlags: 1 }),
+        startTime: [1, 0],
+        endTime: [1, 10],
+        duration: [0, 10],
+        ended: true,
+        status: { code: SpanStatusCode.ERROR, message: 'secret error' },
+        attributes: {},
+        links: [],
+        events: [],
+        resource: {} as ReadableSpan['resource'],
+        instrumentationScope: { name: '@opentelemetry/instrumentation-pg' },
+        droppedAttributesCount: 0,
+        droppedEventsCount: 0,
+        droppedLinksCount: 0,
+      } as unknown as ReadableSpan;
+
+      wrapped.export([spanWithScope], jest.fn());
+      expect(received).toHaveLength(1);
+      expect(received[0].name).toBe('pg.query:QUERY appdb');
+      expect(received[0].status.message).toBeUndefined();
+    });
+  });
+});
