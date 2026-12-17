@@ -50,8 +50,16 @@ jobs:
     - name: Run linting
       run: npm run lint
 
+    - name: '[57.1] Type check src and test'
+      run: |
+        ./node_modules/.bin/tsc --noEmit --listFiles -p tsconfig.json > /tmp/tsc-files.txt
+        grep -q 'test/app.e2e-spec.ts' /tmp/tsc-files.txt && grep -q 'src/main.ts' /tmp/tsc-files.txt
+
     - name: Build
       run: npm run build
+
+    - name: '[57.2][57.3] Build layout'
+      run: test -f dist/main.js && test ! -e dist/src && test ! -e dist/test && test -z "$(find dist -name '*spec.js')"
 
     - name: Run tests
       run: npm run test
