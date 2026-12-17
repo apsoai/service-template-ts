@@ -125,20 +125,92 @@ const DB_ERROR_NAMES = new Set<string>([
 const PG_SQLSTATE_PATTERN =
   /^(?:0[012389ABFLOPZ]|2[0-8BDF]|3[489BDF]|4[024]|5[34578]|72|F0|HV|P0|XX)[0-9A-Z]{3}$/;
 
-// Explicit DB error message prefixes/phrases used when event metadata is absent.
-const DB_ERROR_MESSAGE_PATTERNS = [
+// Explicit DB error message prefixes/messages that identify a DB error even
+// when propagated as a generic Error (e.g. pg prepared-statement conflicts or
+// re-wrapped DB errors).
+const UNAMBIGUOUS_DB_ERROR_MESSAGE_PATTERNS = [
   /^(?:QueryFailedError|TypeORMError|EntityNotFoundError|EntityPropertyNotFoundError|DatabaseError|PgError):/,
   /^Could not find any entity of type "[^"]+" matching:/,
+  /^Prepared statements must be unique - '.*' was used for a different statement$/,
+];
+
+// PostgreSQL constraint error phrases used only when no exception/error type
+// metadata is present on the span or event.
+const FALLBACK_DB_ERROR_MESSAGE_PATTERNS = [
   /\bKey \([^)]+\)=\([^)]*\) (?:already exists|is not present in table)\b/,
   /\bduplicate key value violates unique constraint\b/i,
   /\bviolates (?:foreign key|unique|not-null|check|exclusion) constraint\b/i,
-  /\binvalid input syntax for (?:type )?[a-z]+\b/i,
 ];
 
+const DB_DRIVER_FRAME_PATTERN =
+  /[\\/]node_modules[\\/](?:pg|pg-protocol|pg-pool|mysql|mysql2|typeorm|knex|@electric-sql[\\/]pglite)[\\/]/;
+
 const PG_QUERY_PREFIX = 'pg.query:';
-const SAFE_SPAN_TOKEN_PATTERN = /^[A-Za-z][A-Za-z_]*$/;
 const SAFE_DB_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
-const SAFE_FALLBACK_DB_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const SAFE_GENERIC_DB_SPAN_NAME_PATTERN =
+  /^[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z][A-Za-z0-9_.]*)*$/;
+const MYSQL_INSTRUMENTATION_PATTERN =
+  /^@opentelemetry\/instrumentation-mysql2?$/;
+const MYSQL_DB_SYSTEMS = new Set(['mysql', 'mysql2', 'mariadb']);
+const SAFE_SQL_VERBS = new Set([
+  'ABORT',
+  'ALTER',
+  'ANALYZE',
+  'BEGIN',
+  'CALL',
+  'CHECKPOINT',
+  'CLOSE',
+  'CLUSTER',
+  'COMMENT',
+  'COMMIT',
+  'COPY',
+  'CREATE',
+  'DEALLOCATE',
+  'DECLARE',
+  'DELETE',
+  'DESC',
+  'DESCRIBE',
+  'DISCARD',
+  'DO',
+  'DROP',
+  'END',
+  'EXECUTE',
+  'EXPLAIN',
+  'FETCH',
+  'GRANT',
+  'INSERT',
+  'KILL',
+  'LISTEN',
+  'LOAD',
+  'LOCK',
+  'MERGE',
+  'MOVE',
+  'NOTIFY',
+  'PING',
+  'PREPARE',
+  'REFRESH',
+  'REINDEX',
+  'RELEASE',
+  'REPLACE',
+  'RESET',
+  'REVOKE',
+  'ROLLBACK',
+  'SAVEPOINT',
+  'SELECT',
+  'SET',
+  'SHOW',
+  'START',
+  'TABLE',
+  'TRUNCATE',
+  'UNLISTEN',
+  'UNLOCK',
+  'UPDATE',
+  'UPSERT',
+  'USE',
+  'VACUUM',
+  'VALUES',
+  'WITH',
+]);
 
 function isTruthyFlag(value: string | undefined): boolean {
   const normalized = (value || '').trim().toLowerCase();
@@ -178,16 +250,32 @@ function redactAttributes(
   return changed ? cleaned : attributes;
 }
 
+function getInstrumentationScopeName(span: ReadableSpan): string {
+  const scoped = span as SpanWithOptionalScope;
+  return (
+    scoped.instrumentationLibrary?.name ??
+    scoped.instrumentationScope?.name ??
+    ''
+  );
+}
+
 function isDatabaseSpan(span: ReadableSpan): boolean {
   for (const key of Object.keys(span.attributes)) {
     if (key.startsWith('db.')) return true;
   }
-  const scoped = span as SpanWithOptionalScope;
-  const scopeName =
-    scoped.instrumentationLibrary?.name ??
-    scoped.instrumentationScope?.name ??
-    '';
-  return DB_INSTRUMENTATION_PATTERN.test(scopeName);
+  return DB_INSTRUMENTATION_PATTERN.test(getInstrumentationScopeName(span));
+}
+
+function isMysqlSpan(span: ReadableSpan): boolean {
+  if (MYSQL_INSTRUMENTATION_PATTERN.test(getInstrumentationScopeName(span))) {
+    return true;
+  }
+  const dbSystem =
+    span.attributes['db.system'] ?? span.attributes['db.system.name'];
+  return (
+    typeof dbSystem === 'string' &&
+    MYSQL_DB_SYSTEMS.has(dbSystem.trim().toLowerCase())
+  );
 }
 
 function isDbErrorTypeName(rawType: string): boolean {
@@ -212,15 +300,36 @@ function extractErrorNameFromStack(stack: string): string | undefined {
   return /^[A-Za-z0-9_.$]+$/.test(candidate) ? candidate : undefined;
 }
 
-function isDbErrorMessage(message: unknown): boolean {
+function isTopFrameFromDbDriver(stack: string): boolean {
+  const lines = stack.split(/\r?\n/);
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s+at\s+/.test(line)) {
+      return DB_DRIVER_FRAME_PATTERN.test(line);
+    }
+  }
+  return false;
+}
+
+function isUnambiguousDbErrorMessage(message: unknown): boolean {
   if (typeof message !== 'string' || message.length === 0) return false;
-  return DB_ERROR_MESSAGE_PATTERNS.some((pattern) => pattern.test(message));
+  return UNAMBIGUOUS_DB_ERROR_MESSAGE_PATTERNS.some((pattern) =>
+    pattern.test(message),
+  );
+}
+
+function isFallbackDbErrorMessage(message: unknown): boolean {
+  if (typeof message !== 'string' || message.length === 0) return false;
+  return FALLBACK_DB_ERROR_MESSAGE_PATTERNS.some((pattern) =>
+    pattern.test(message),
+  );
 }
 
 function isDbErrorEvent(event: TimedEvent): boolean {
   if (event.name !== 'exception' || !event.attributes) return false;
   const rawType = event.attributes['exception.type'];
-  if (typeof rawType === 'string' && isDbErrorTypeName(rawType)) {
+  const hasType = typeof rawType === 'string' && rawType.trim().length > 0;
+  if (hasType && isDbErrorTypeName(rawType)) {
     return true;
   }
   const rawStack = event.attributes['exception.stacktrace'];
@@ -229,15 +338,23 @@ function isDbErrorEvent(event: TimedEvent): boolean {
     if (stackErrorName && isDbErrorTypeName(stackErrorName)) {
       return true;
     }
+    if (isTopFrameFromDbDriver(rawStack)) {
+      return true;
+    }
   }
-  if (isDbErrorMessage(event.attributes['exception.message'])) {
+  const message = event.attributes['exception.message'];
+  if (isUnambiguousDbErrorMessage(message)) {
+    return true;
+  }
+  if (!hasType && isFallbackDbErrorMessage(message)) {
     return true;
   }
   return false;
 }
 
 function hasPropagatedDbError(span: ReadableSpan): boolean {
-  if (span.events.some(isDbErrorEvent)) {
+  const exceptionEvents = span.events.filter((e) => e.name === 'exception');
+  if (exceptionEvents.some(isDbErrorEvent)) {
     return true;
   }
   const rawErrorType =
@@ -247,16 +364,35 @@ function hasPropagatedDbError(span: ReadableSpan): boolean {
   if (typeof rawErrorType === 'string' && isDbErrorTypeName(rawErrorType)) {
     return true;
   }
+
+  const hasExceptionType =
+    (typeof rawErrorType === 'string' && rawErrorType.trim().length > 0) ||
+    exceptionEvents.some(
+      (e) =>
+        typeof e.attributes?.['exception.type'] === 'string' &&
+        e.attributes['exception.type'].trim().length > 0,
+    );
+
   if (
-    isDbErrorMessage(span.status.message) ||
-    isDbErrorMessage(span.attributes['http.error_message'])
+    isUnambiguousDbErrorMessage(span.status.message) ||
+    isUnambiguousDbErrorMessage(span.attributes['http.error_message'])
   ) {
     return true;
   }
-  // Fail closed when SDK event limits dropped exception events on an error span,
-  // because dropped event metadata may have identified a database error.
+  if (
+    !hasExceptionType &&
+    (isFallbackDbErrorMessage(span.status.message) ||
+      isFallbackDbErrorMessage(span.attributes['http.error_message']))
+  ) {
+    return true;
+  }
+
+  // Fail closed only when dropped events could have removed all exception
+  // metadata (no exception event remains and no error type attribute is present).
   if (
     (span.droppedEventsCount ?? 0) > 0 &&
+    exceptionEvents.length === 0 &&
+    !hasExceptionType &&
     (span.status.code === SPAN_STATUS_ERROR ||
       typeof span.attributes['http.error_message'] === 'string')
   ) {
@@ -269,21 +405,31 @@ function redactStatus(status: SpanStatus): SpanStatus {
   return status.message === undefined ? status : { code: status.code };
 }
 
-function redactEvents(events: TimedEvent[]): TimedEvent[] {
+function redactEvents(
+  events: TimedEvent[],
+  stripErrors: boolean,
+): TimedEvent[] {
   let changed = false;
   const cleaned = events.map((event) => {
-    if (event.name !== 'exception' || !event.attributes) return event;
+    if (!event.attributes) return event;
     const attrs = event.attributes;
-    if (!('exception.message' in attrs) && !('exception.stacktrace' in attrs)) {
-      return event;
-    }
-    changed = true;
+    const isException = event.name === 'exception';
+    let eventChanged = false;
     const nextAttrs: Attributes = {};
     for (const key of Object.keys(attrs)) {
-      if (key === 'exception.message' || key === 'exception.stacktrace')
+      if (
+        isSensitiveAttribute(key, stripErrors) ||
+        (stripErrors &&
+          isException &&
+          (key === 'exception.message' || key === 'exception.stacktrace'))
+      ) {
+        eventChanged = true;
         continue;
+      }
       nextAttrs[key] = attrs[key];
     }
+    if (!eventChanged) return event;
+    changed = true;
     return { ...event, attributes: nextAttrs };
   });
   return changed ? cleaned : events;
@@ -302,31 +448,37 @@ function splitPgQueryName(
         dbSuffix: suffix,
       };
     }
-    return { token: rest, dbSuffix: '' };
-  }
-  const lastSpace = rest.lastIndexOf(' ');
-  if (lastSpace !== -1) {
-    const candidateDb = rest.slice(lastSpace + 1);
-    if (SAFE_FALLBACK_DB_NAME_PATTERN.test(candidateDb)) {
-      return {
-        token: rest.slice(0, lastSpace),
-        dbSuffix: ` ${candidateDb}`,
-      };
-    }
   }
   return { token: rest, dbSuffix: '' };
 }
 
+function extractSafeSqlVerb(text: string): string | undefined {
+  const match = text.match(/^\s*([A-Za-z]+)(?:$|[\s(;\-/*+'"])/);
+  if (!match) return undefined;
+  const upper = match[1].toUpperCase();
+  return SAFE_SQL_VERBS.has(upper) ? upper : undefined;
+}
+
 function sanitizeDbSpanName(span: ReadableSpan): string {
-  if (!span.name.startsWith(PG_QUERY_PREFIX)) return span.name;
-  const rest = span.name.slice(PG_QUERY_PREFIX.length);
-  const { token, dbSuffix } = splitPgQueryName(rest, span.attributes);
-  if (SAFE_SPAN_TOKEN_PATTERN.test(token)) {
-    return dbSuffix ? `${PG_QUERY_PREFIX}${token}${dbSuffix}` : span.name;
+  if (span.name.startsWith(PG_QUERY_PREFIX)) {
+    const rest = span.name.slice(PG_QUERY_PREFIX.length);
+    const { token, dbSuffix } = splitPgQueryName(rest, span.attributes);
+    const hasPreparedPlan =
+      typeof span.attributes['db.postgresql.plan'] === 'string' &&
+      span.attributes['db.postgresql.plan'].length > 0;
+    if (hasPreparedPlan) {
+      return `${PG_QUERY_PREFIX}QUERY${dbSuffix}`;
+    }
+    const verb = extractSafeSqlVerb(token) ?? 'QUERY';
+    return `${PG_QUERY_PREFIX}${verb}${dbSuffix}`;
   }
-  const verbMatch = token.match(/^[A-Za-z]+/);
-  const normalizedVerb = verbMatch ? verbMatch[0].toUpperCase() : 'QUERY';
-  return `${PG_QUERY_PREFIX}${normalizedVerb}${dbSuffix}`;
+  if (isMysqlSpan(span)) {
+    return extractSafeSqlVerb(span.name) ?? 'QUERY';
+  }
+  if (SAFE_GENERIC_DB_SPAN_NAME_PATTERN.test(span.name)) {
+    return span.name;
+  }
+  return extractSafeSqlVerb(span.name) ?? 'db.query';
 }
 
 function redactSpan(span: ReadableSpan): ReadableSpan {
@@ -335,7 +487,7 @@ function redactSpan(span: ReadableSpan): ReadableSpan {
 
   const nextAttributes = redactAttributes(span.attributes, stripErrors);
   const nextStatus = stripErrors ? redactStatus(span.status) : span.status;
-  const nextEvents = stripErrors ? redactEvents(span.events) : span.events;
+  const nextEvents = redactEvents(span.events, stripErrors);
   const nextName = isDb ? sanitizeDbSpanName(span) : span.name;
 
   const descriptors: PropertyDescriptorMap = {};

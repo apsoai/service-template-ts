@@ -31,6 +31,7 @@ interface StubPgClient {
   }>;
   _pulseQueryQueue: () => void;
   connection: unknown;
+  connectionParameters: { database?: string };
   query: (
     textOrConfig: string | Record<string, unknown>,
     values?: unknown[],
@@ -161,6 +162,7 @@ describe('tracing SQL statement redaction', () => {
   beforeEach(() => {
     delete process.env.APSO_TRACE_SQL;
     delete process.env.OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT;
+    delete process.env.OTEL_SPAN_EVENT_COUNT_LIMIT;
     delete process.env.OTEL_ENABLED;
     delete process.env.APSO_TELEMETRY;
   });
@@ -691,7 +693,7 @@ describe('tracing SQL statement redaction', () => {
 
       wrapped.export([spanWithScope], jest.fn());
       expect(received).toHaveLength(1);
-      expect(received[0].name).toBe('pg.query:QUERY appdb');
+      expect(received[0].name).toBe('pg.query:QUERY');
       expect(received[0].status.message).toBeUndefined();
     });
 
@@ -877,7 +879,7 @@ describe('tracing SQL statement redaction', () => {
       expect(exported[0].name).toBe('pg.query:SELECT appdb');
       expect(exported[0].attributes).not.toHaveProperty(['db.statement']);
 
-      expect(exported[1].name).toBe('pg.query:SELECT appdb');
+      expect(exported[1].name).toBe('pg.query:QUERY appdb');
       expect(exported[1].attributes).not.toHaveProperty(['db.statement']);
       expect(exported[1].attributes).not.toHaveProperty(['db.postgresql.plan']);
 
@@ -1025,6 +1027,285 @@ describe('tracing SQL statement redaction', () => {
       expect(exported[0].attributes).not.toHaveProperty([
         'db.postgresql.values',
       ]);
+      await provider.shutdown();
+    });
+
+    it('strips customer data from pg prepared statement names with or without db.name', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+
+      await runWithPgInstrumentation(provider, async (createClient) => {
+        const client = createClient();
+        await client.query({
+          name: 'Alice_Smith',
+          text: 'SELECT 1',
+        });
+        await client.query({
+          name: 'alice@example.com',
+          text: 'SELECT 1',
+        });
+        await client.query({
+          name: 'select_alice_smith',
+          text: 'SELECT 1',
+        });
+
+        const noDbClient = createClient();
+        noDbClient.connectionParameters.database = undefined;
+        await noDbClient.query({
+          name: 'lookup secretvalue',
+          text: 'SELECT 1',
+        });
+        await noDbClient.query({
+          name: 'SELECT secretvalue',
+          text: 'SELECT 1',
+        });
+      });
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(5);
+      expect(exported[0].name).toBe('pg.query:QUERY appdb');
+      expect(exported[1].name).toBe('pg.query:QUERY appdb');
+      expect(exported[2].name).toBe('pg.query:QUERY appdb');
+      expect(exported[3].name).toBe('pg.query:QUERY');
+      expect(exported[4].name).toBe('pg.query:QUERY');
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson.toLowerCase()).not.toContain('alice');
+      expect(otlpJson.toLowerCase()).not.toContain('secretvalue');
+      await provider.shutdown();
+    });
+
+    it('does not leak prepared statement words when OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT=0 drops db.name and db.postgresql.plan', async () => {
+      process.env.OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT = '0';
+      const { mem, provider } = setupWrappedPipeline();
+
+      await runWithPgInstrumentation(provider, async (createClient) => {
+        const noDbClient = createClient();
+        noDbClient.connectionParameters.database = undefined;
+        await noDbClient.query({
+          name: 'lookup secretvalue',
+          text: 'SELECT 1',
+        });
+        await noDbClient.query({
+          name: 'SELECT secretvalue',
+          text: 'SELECT 1',
+        });
+        await noDbClient.query({
+          name: 'Alice_Smith',
+          text: 'SELECT 1',
+        });
+        await noDbClient.query({
+          name: 'select_alice_smith',
+          text: 'SELECT 1',
+        });
+        await noDbClient.query('SELECT 1');
+      });
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(5);
+      expect(exported[0].name).toBe('pg.query:QUERY');
+      expect(exported[1].name).toBe('pg.query:SELECT');
+      expect(exported[2].name).toBe('pg.query:QUERY');
+      expect(exported[3].name).toBe('pg.query:QUERY');
+      expect(exported[4].name).toBe('pg.query:SELECT');
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson.toLowerCase()).not.toContain('secretvalue');
+      expect(otlpJson.toLowerCase()).not.toContain('alice');
+      await provider.shutdown();
+    });
+
+    it('sanitizes SQL literals from MySQL and MySQL2 span names', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const mysql2Tracer = provider.getTracer(
+        '@opentelemetry/instrumentation-mysql2',
+      );
+      const mysqlTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-mysql',
+      );
+
+      const s1 = mysql2Tracer.startSpan("SELECT('alice@example.com')", {
+        attributes: {
+          'db.system': 'mysql',
+          'db.statement': "SELECT('alice@example.com')",
+        },
+      });
+      s1.end();
+
+      const s2 = mysql2Tracer.startSpan(
+        "SELECT\n* FROM users WHERE email = 'alice@example.com'",
+        {
+          attributes: {
+            'db.system': 'mysql',
+            'db.statement':
+              "SELECT\n* FROM users WHERE email = 'alice@example.com'",
+          },
+        },
+      );
+      s2.end();
+
+      const s3 = mysqlTracer.startSpan('SELECT-314159265', {
+        attributes: { 'db.system': 'mysql' },
+      });
+      s3.end();
+
+      const s4 = mysql2Tracer.startSpan("/*alice@example.com*/SELECT", {
+        attributes: { 'db.system': 'mysql' },
+      });
+      s4.end();
+
+      const s5 = mysql2Tracer.startSpan('SELECT', {
+        attributes: {
+          'db.system': 'mysql',
+          'db.statement': "SELECT * FROM users WHERE email = 'alice@example.com'",
+        },
+      });
+      s5.end();
+
+      // Also verify attribute-limited MySQL2 spans (detected by instrumentation scope)
+      const s6 = mysql2Tracer.startSpan("SELECT('alice@example.com')");
+      s6.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(6);
+      expect(exported[0].name).toBe('SELECT');
+      expect(exported[1].name).toBe('SELECT');
+      expect(exported[2].name).toBe('SELECT');
+      expect(exported[3].name).toBe('QUERY');
+      expect(exported[4].name).toBe('SELECT');
+      expect(exported[5].name).toBe('SELECT');
+
+      for (const span of exported) {
+        expect(span.attributes).not.toHaveProperty(['db.statement']);
+      }
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).not.toContain('314159265');
+      await provider.shutdown();
+    });
+
+    it('preserves diagnostic details on non-DB error spans when an earlier non-exception event is dropped', async () => {
+      process.env.OTEL_SPAN_EVENT_COUNT_LIMIT = '1';
+      const { mem, provider } = setupWrappedPipeline();
+      const tracer = provider.getTracer('@opentelemetry/instrumentation-http');
+
+      const span = tracer.startSpan('POST /api/users', {
+        attributes: { 'http.route': '/api/users' },
+      });
+      span.addEvent('request-start');
+      const err = new Error('boom');
+      span.setStatus({ code: SpanStatusCode.ERROR, message: 'boom' });
+      span.recordException(err);
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].droppedEventsCount).toBe(1);
+      expect(exported[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(exported[0].status.message).toBe('boom');
+      expect(exported[0].events).toHaveLength(1);
+      expect(exported[0].events[0].name).toBe('exception');
+      expect(exported[0].events[0].attributes?.['exception.message']).toBe(
+        'boom',
+      );
+      expect(
+        exported[0].events[0].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+      await provider.shutdown();
+    });
+
+    it('does not misclassify ordinary application validation errors as DB errors', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const tracer = provider.getTracer('@opentelemetry/instrumentation-http');
+
+      const validationErr = new Error('invalid input syntax for date');
+      const s1 = tracer.startSpan('POST /api/events', {
+        attributes: {
+          'http.route': '/api/events',
+          'http.error_name': 'Error',
+          'http.error_message': validationErr.message,
+        },
+      });
+      s1.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: validationErr.message,
+      });
+      s1.recordException(validationErr);
+      s1.end();
+
+      // Also verify status-only span without an exception event
+      const s2 = tracer.startSpan('POST /api/events', {
+        attributes: { 'http.route': '/api/events' },
+      });
+      s2.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'invalid input syntax for date',
+      });
+      s2.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+      expect(exported[0].status.message).toBe('invalid input syntax for date');
+      expect(exported[0].attributes['http.error_message']).toBe(
+        'invalid input syntax for date',
+      );
+      expect(exported[0].events[0].attributes?.['exception.message']).toBe(
+        'invalid input syntax for date',
+      );
+      expect(
+        exported[0].events[0].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+      expect(exported[1].status.message).toBe('invalid input syntax for date');
+      await provider.shutdown();
+    });
+
+    it('strips propagated pg prepared-statement conflict errors and SQL attributes attached to span events', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+      const conflictErr = new Error(
+        "Prepared statements must be unique - 'lookup-alice@example.com' was used for a different statement",
+      );
+      const nestSpan = nestTracer.startSpan('UsersController.lookup', {
+        attributes: { component: '@nestjs/core' },
+      });
+      nestSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: conflictErr.message,
+      });
+      nestSpan.recordException(conflictErr);
+      nestSpan.end();
+
+      const dbTracer = provider.getTracer('synthetic-db');
+      const dbSpan = dbTracer.startSpan('db.query', {
+        attributes: { 'db.system.name': 'postgresql' },
+      });
+      dbSpan.addEvent('query', {
+        'db.statement': "SELECT 'alice@example.com'",
+        'db.query.parameter.0': 'alice@example.com',
+        stage: 'execute',
+      });
+      dbSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+      expect(exported[1].events[0].attributes).toEqual({ stage: 'execute' });
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
       await provider.shutdown();
     });
   });
