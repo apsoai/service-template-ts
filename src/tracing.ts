@@ -409,6 +409,9 @@ function isFallbackDbErrorMessage(message: unknown): boolean {
 }
 
 function isDbErrorEventAttributes(attrs: Attributes): boolean {
+  if (hasDbAttributes(attrs)) {
+    return true;
+  }
   const rawType = attrs['exception.type'];
   const hasType = typeof rawType === 'string' && rawType.trim().length > 0;
   if (hasType && isDbErrorTypeName(rawType, true)) {

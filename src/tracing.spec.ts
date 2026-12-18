@@ -1895,10 +1895,8 @@ describe('tracing SQL statement redaction', () => {
       nestSpan.recordException(qfe);
       nestSpan.setStatus({ code: SpanStatusCode.ERROR, message: qfe.message });
       nestSpan.recordException(cleanupErr);
-      nestSpan.addEvent('exception', {
-        'exception.type': 'Error',
-        'exception.message': 'rollback warning',
-        'exception.stacktrace': 'Error: rollback warning\n    at handler',
+      nestSpan.addEvent('cleanup-log', {
+        note: 'rollback warning',
         'db.query.parameter.0': 'alice@example.com',
       });
       nestSpan.end();
@@ -1942,16 +1940,10 @@ describe('tracing SQL statement redaction', () => {
         expNest.events[1].attributes?.['exception.stacktrace'],
       ).toBeDefined();
 
-      // Unrelated exception event with SQL attribute: SQL attribute stripped, error details kept
-      expect(expNest.events[2].attributes?.['exception.message']).toBe(
-        'rollback warning',
-      );
-      expect(expNest.events[2].attributes?.['exception.stacktrace']).toBe(
-        'Error: rollback warning\n    at handler',
-      );
-      expect(expNest.events[2].attributes).not.toHaveProperty([
-        'db.query.parameter.0',
-      ]);
+      // Non-exception event with SQL attribute: SQL attribute stripped, non-SQL kept
+      expect(expNest.events[2].attributes).toEqual({
+        note: 'rollback warning',
+      });
 
       // DB span: status and exception details remain redacted
       const expDb = exported[1];
@@ -2056,6 +2048,43 @@ describe('tracing SQL statement redaction', () => {
       expect(otlpJson).not.toContain('alice@example.com');
       expect(otlpJson).not.toContain('bob@example.com');
       expect(otlpJson).toContain('upstream timeout');
+      await provider.shutdown();
+    });
+
+    it('redacts exception details and status message when a non-DB span exception event carries db.* attributes', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      const span = nestTracer.startSpan('UsersController.create', {
+        attributes: { component: '@nestjs/core' },
+      });
+      span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'secret db failure for alice@example.com',
+      });
+      span.addEvent('exception', {
+        'db.system': 'postgresql',
+        'exception.type': 'Error',
+        'exception.message': 'secret db failure for alice@example.com',
+        'exception.stacktrace':
+          'Error: secret db failure for alice@example.com\n    at UsersController.create',
+      });
+      span.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events).toHaveLength(1);
+      expect(exported[0].events[0].attributes).toEqual({
+        'db.system': 'postgresql',
+        'exception.type': 'Error',
+      });
+      expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
       await provider.shutdown();
     });
   });
