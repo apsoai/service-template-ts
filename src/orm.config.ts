@@ -7,6 +7,10 @@ import {
 import { join } from 'path';
 import AppConfig from './config';
 import { usePGlite, useNoDatabase } from './config/database.config';
+import {
+  initializeTrackedDataSource,
+  isBootstrapAborted,
+} from './config/datasource-lifecycle';
 
 // Conditionally import PGliteDriver only when needed.
 // Fail-fast if DATABASE_TYPE=pglite but the driver can't load -- never silently
@@ -78,24 +82,40 @@ const ormConfig = useNoDatabase
       logging: AppConfig.database?.logging ?? false,
     };
 
-export const typeOrmAsyncConfig: TypeOrmModuleAsyncOptions | null = useNoDatabase
-  ? null
-  : {
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: async (): Promise<TypeOrmModuleOptions> => {
-        // Never log the password: these logs go to CloudWatch and the Apso dashboard.
-        console.log('ORM CONFIG', {
-          ...ormConfig,
-          ...('password' in ormConfig! ? { password: '[redacted]' } : {}),
-          driver: usePGlite ? '[PGliteDriver]' : undefined,
-        });
-        if (usePGlite) {
-          console.log('Using PGlite in-memory database');
-        }
-        return ormConfig!;
-      },
-    };
+export const typeOrmAsyncConfig: TypeOrmModuleAsyncOptions | null =
+  useNoDatabase || !ormConfig
+    ? null
+    : {
+        imports: [ConfigModule],
+        inject: [ConfigService],
+        useFactory: async (): Promise<TypeOrmModuleOptions> => {
+          // Never log the password: these logs go to CloudWatch and the Apso dashboard.
+          console.log('ORM CONFIG', {
+            ...ormConfig,
+            ...('password' in ormConfig ? { password: '[redacted]' } : {}),
+            driver: usePGlite ? '[PGliteDriver]' : undefined,
+          });
+          if (usePGlite) {
+            console.log('Using PGlite in-memory database');
+          }
+          return {
+            ...ormConfig,
+            toRetry: () => !isBootstrapAborted(),
+          };
+        },
+        dataSourceFactory: async (options) => {
+          if (!options) {
+            throw new Error('TypeORM DataSource options are required');
+          }
+          const dataSource = new DataSource(options);
+          if ((options as TypeOrmModuleOptions).manualInitialization) {
+            return dataSource;
+          }
+          return initializeTrackedDataSource(dataSource, {
+            sharedSingleton: usePGlite,
+          });
+        },
+      };
 
 // Export flag for app.module.ts to conditionally include TypeOrmModule
 export { useNoDatabase };
