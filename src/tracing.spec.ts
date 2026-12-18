@@ -2350,5 +2350,135 @@ describe('tracing SQL statement redaction', () => {
       expect(otlpJson).not.toContain('eve@example.com');
       await provider.shutdown();
     });
+
+    it('redacts PGlite 22007 to_date errors wrapped via Error cause while preserving sibling non-DB exceptions', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+      const httpTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-http',
+      );
+
+      const Mod = Module as unknown as {
+        new (id: string): {
+          filename: string;
+          paths: string[];
+          require: (id: string) => unknown;
+        };
+        _nodeModulePaths: (dir: string) => string[];
+      };
+      const loader = new Mod(__filename);
+      loader.filename = __filename;
+      loader.paths = Mod._nodeModulePaths(path.dirname(__filename));
+      const { PGlite } = loader.require('@electric-sql/pglite') as {
+        PGlite: new () => {
+          query: (sql: string, params?: unknown[]) => Promise<unknown>;
+          close: () => Promise<void>;
+        };
+      };
+      const db = new PGlite();
+      let pgErr: Error | undefined;
+      try {
+        await db.query("SELECT to_date($1, 'MONTH')", ['alice@example.com']);
+      } catch (e) {
+        pgErr = e as Error;
+      } finally {
+        await db.close();
+      }
+      expect(pgErr).toBeDefined();
+      expect(pgErr?.message).toContain('alice@example.com');
+
+      const ErrorWithCause = Error as unknown as new (
+        message?: string,
+        options?: { cause?: unknown },
+      ) => Error;
+
+      // 1. Rethrown PGlite 22007 error via { cause } alongside an unrelated cleanup error
+      const wrapped = new ErrorWithCause(pgErr?.message, { cause: pgErr });
+      const span1 = nestTracer.startSpan('ReportsController.generate', {
+        attributes: { component: '@nestjs/core' },
+      });
+      span1.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: wrapped.message,
+      });
+      span1.recordException(wrapped);
+      span1.recordException(new Error('cleanup failed'));
+      span1.end();
+
+      // 2. Arbitrary custom message wrapping PGlite error via { cause } (structural cause-chain detection)
+      const customWrapped = new ErrorWithCause(
+        'Could not process request for bob@example.com',
+        { cause: pgErr },
+      );
+      const span2 = nestTracer.startSpan('ReportsController.export', {
+        attributes: { component: '@nestjs/core' },
+      });
+      span2.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: customWrapped.message,
+      });
+      span2.recordException(customWrapped);
+      span2.end();
+
+      // 3. Cyclic non-DB error must not loop and must preserve diagnostics
+      const cyclicErr = new Error('cyclic non-db failure') as Error & {
+        cause?: unknown;
+      };
+      cyclicErr.cause = cyclicErr;
+      const span3 = httpTracer.startSpan('GET /api/check', {
+        attributes: { 'http.route': '/api/check' },
+      });
+      span3.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: cyclicErr.message,
+      });
+      span3.recordException(cyclicErr);
+      span3.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(3);
+
+      // Span 1: status and wrapped PGlite event redacted; sibling cleanup failed preserved
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events).toHaveLength(2);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+      expect(exported[0].events[1].attributes?.['exception.message']).toBe(
+        'cleanup failed',
+      );
+      expect(
+        exported[0].events[1].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+
+      // Span 2: custom message wrapping DB error via cause is structurally redacted
+      expect(exported[1].status.message).toBeUndefined();
+      expect(exported[1].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[1].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      // Span 3: cyclic non-DB error preserved
+      expect(exported[2].status.message).toBe('cyclic non-db failure');
+      expect(exported[2].events[0].attributes?.['exception.message']).toBe(
+        'cyclic non-db failure',
+      );
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).not.toContain('bob@example.com');
+      expect(otlpJson).toContain('cleanup failed');
+      expect(otlpJson).toContain('cyclic non-db failure');
+      await provider.shutdown();
+    });
   });
 });

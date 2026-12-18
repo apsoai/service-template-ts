@@ -166,6 +166,7 @@ const UNAMBIGUOUS_DB_ERROR_MESSAGE_PATTERNS = [
   /\bmalformed (?:array|record|range) literal:/i,
   /\binvalid byte sequence for encoding\b/i,
   /\bis out of range for type\b/i,
+  /\binvalid value "[^"]*" for "[^"]+"/i,
 ];
 
 // PostgreSQL constraint error phrases used only when no exception/error type
@@ -264,18 +265,34 @@ const SAFE_SQL_VERBS = new Set([
 ]);
 
 const DB_ERROR_SPANS_KEY = Symbol.for('apso.tracing.dbErrorSpans');
+const DB_ERROR_EVENTS_KEY = Symbol.for('apso.tracing.dbErrorEvents');
 const SPAN_ADD_EVENT_PATCHED_KEY = Symbol.for('apso.tracing.addEventPatched');
+const SPAN_RECORD_EXCEPTION_PATCHED_KEY = Symbol.for(
+  'apso.tracing.recordExceptionPatched',
+);
 
-type GlobalWithDbErrorSpans = typeof globalThis & {
+const MAX_EXCEPTION_CAUSE_DEPTH = 6;
+const MAX_EXCEPTION_CAUSE_NODES = 24;
+
+type GlobalWithDbErrorTracking = typeof globalThis & {
   [DB_ERROR_SPANS_KEY]?: WeakSet<object>;
+  [DB_ERROR_EVENTS_KEY]?: WeakSet<object>;
 };
 
 function getDbErrorSpans(): WeakSet<object> {
-  const g = globalThis as GlobalWithDbErrorSpans;
+  const g = globalThis as GlobalWithDbErrorTracking;
   if (!g[DB_ERROR_SPANS_KEY]) {
     g[DB_ERROR_SPANS_KEY] = new WeakSet<object>();
   }
   return g[DB_ERROR_SPANS_KEY];
+}
+
+function getDbErrorEvents(): WeakSet<object> {
+  const g = globalThis as GlobalWithDbErrorTracking;
+  if (!g[DB_ERROR_EVENTS_KEY]) {
+    g[DB_ERROR_EVENTS_KEY] = new WeakSet<object>();
+  }
+  return g[DB_ERROR_EVENTS_KEY];
 }
 
 function isTrackedDbErrorSpan(span: ReadableSpan): boolean {
@@ -484,8 +501,145 @@ function isDbErrorAttributes(
   return false;
 }
 
+function isDbExceptionObject(exception: unknown): boolean {
+  const visited = new Set<unknown>();
+  const queue: Array<{ value: unknown; depth: number }> = [
+    { value: exception, depth: 0 },
+  ];
+  let inspected = 0;
+
+  while (queue.length > 0 && inspected < MAX_EXCEPTION_CAUSE_NODES) {
+    const item = queue.shift();
+    if (!item) break;
+    const { value, depth } = item;
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string') {
+      if (
+        isUnambiguousDbErrorMessage(value) ||
+        isFallbackDbErrorMessage(value)
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (typeof value !== 'object') continue;
+    if (visited.has(value)) continue;
+    visited.add(value);
+    inspected++;
+
+    const err = value as Record<string, unknown>;
+    let name: unknown;
+    let code: unknown;
+    let message: unknown;
+    let stack: unknown;
+    let driverError: unknown;
+    let query: unknown;
+    let parameters: unknown;
+    let params: unknown;
+    let severity: unknown;
+    let sqlState: unknown;
+    let sqlMessage: unknown;
+    let sql: unknown;
+    let hasPgWireMeta = false;
+    let cause: unknown;
+    let errors: unknown;
+
+    try {
+      name = err.name;
+      code = err.code;
+      message = err.message;
+      stack = err.stack;
+      driverError = err.driverError;
+      query = err.query;
+      parameters = err.parameters;
+      params = err.params;
+      severity = err.severity;
+      sqlState = err.sqlState;
+      sqlMessage = err.sqlMessage;
+      sql = err.sql;
+      hasPgWireMeta =
+        typeof severity === 'string' &&
+        (typeof err.routine === 'string' ||
+          typeof err.position === 'string' ||
+          typeof err.detail === 'string' ||
+          typeof err.schema === 'string' ||
+          typeof err.table === 'string' ||
+          typeof err.constraint === 'string' ||
+          typeof err.file === 'string');
+      cause = err.cause;
+      errors = err.errors;
+    } catch {
+      continue;
+    }
+
+    if (typeof name === 'string' && isDbErrorTypeName(name, true)) {
+      return true;
+    }
+    if (typeof code === 'string' && isDbErrorTypeName(code, false)) {
+      return true;
+    }
+    if (
+      typeof sqlState === 'string' ||
+      typeof sqlMessage === 'string' ||
+      typeof sql === 'string'
+    ) {
+      return true;
+    }
+    if (driverError !== undefined && driverError !== null) {
+      return true;
+    }
+    if (
+      typeof query === 'string' &&
+      (Array.isArray(parameters) || Array.isArray(params))
+    ) {
+      return true;
+    }
+    if (hasPgWireMeta) {
+      return true;
+    }
+    if (typeof stack === 'string') {
+      const stackErrorName = extractErrorNameFromStack(stack);
+      if (stackErrorName && isDbErrorTypeName(stackErrorName, true)) {
+        return true;
+      }
+      if (isTopFrameFromDbDriver(stack)) {
+        return true;
+      }
+    }
+    if (typeof message === 'string') {
+      if (isUnambiguousDbErrorMessage(message)) {
+        return true;
+      }
+      const hasSpecificType =
+        (typeof name === 'string' && isSpecificErrorNameAttribute(name)) ||
+        (typeof code === 'string' && isSpecificErrorNameAttribute(code));
+      if (!hasSpecificType && isFallbackDbErrorMessage(message)) {
+        return true;
+      }
+    }
+
+    if (depth < MAX_EXCEPTION_CAUSE_DEPTH) {
+      if (cause !== undefined && cause !== null) {
+        queue.push({ value: cause, depth: depth + 1 });
+      }
+      if (driverError !== undefined && driverError !== null) {
+        queue.push({ value: driverError, depth: depth + 1 });
+      }
+      if (Array.isArray(errors)) {
+        for (const inner of errors) {
+          queue.push({ value: inner, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 function isDbErrorEvent(event: TimedEvent): boolean {
-  if (event.name !== 'exception' || !event.attributes) return false;
+  if (event.name !== 'exception') return false;
+  if (getDbErrorEvents().has(event)) return true;
+  if (!event.attributes) return false;
   return isDbErrorAttributes(event.attributes);
 }
 
@@ -524,37 +678,88 @@ function installDbErrorEventTracker(): void {
           attributesOrStartTime?: Attributes | api.TimeInput,
           startTime?: api.TimeInput,
         ) => unknown;
+        recordException?: (
+          exception: api.Exception,
+          time?: api.TimeInput,
+        ) => void;
+        events?: TimedEvent[];
+        droppedEventsCount?: number;
         isRecording?: () => boolean;
         [SPAN_ADD_EVENT_PATCHED_KEY]?: boolean;
+        [SPAN_RECORD_EXCEPTION_PATCHED_KEY]?: boolean;
       }
     | undefined;
-  if (
-    !spanProto ||
-    typeof spanProto.addEvent !== 'function' ||
-    spanProto[SPAN_ADD_EVENT_PATCHED_KEY]
-  ) {
+  if (!spanProto) {
     return;
   }
-  const origAddEvent = spanProto.addEvent;
-  spanProto[SPAN_ADD_EVENT_PATCHED_KEY] = true;
-  spanProto.addEvent = function patchedAddEvent(
-    name: string,
-    attributesOrStartTime?: Attributes | api.TimeInput,
-    startTime?: api.TimeInput,
-  ): unknown {
-    if (
-      name === 'exception' &&
-      (!this.isRecording || this.isRecording()) &&
-      attributesOrStartTime &&
-      typeof attributesOrStartTime === 'object' &&
-      !Array.isArray(attributesOrStartTime) &&
-      !(attributesOrStartTime instanceof Date) &&
-      isDbErrorAttributes(attributesOrStartTime as Attributes)
-    ) {
-      getDbErrorSpans().add(this);
-    }
-    return origAddEvent.call(this, name, attributesOrStartTime, startTime);
-  };
+  if (
+    typeof spanProto.addEvent === 'function' &&
+    !spanProto[SPAN_ADD_EVENT_PATCHED_KEY]
+  ) {
+    const origAddEvent = spanProto.addEvent;
+    spanProto[SPAN_ADD_EVENT_PATCHED_KEY] = true;
+    spanProto.addEvent = function patchedAddEvent(
+      name: string,
+      attributesOrStartTime?: Attributes | api.TimeInput,
+      startTime?: api.TimeInput,
+    ): unknown {
+      if (
+        name === 'exception' &&
+        (!this.isRecording || this.isRecording()) &&
+        attributesOrStartTime &&
+        typeof attributesOrStartTime === 'object' &&
+        !Array.isArray(attributesOrStartTime) &&
+        !(attributesOrStartTime instanceof Date) &&
+        isDbErrorAttributes(attributesOrStartTime as Attributes)
+      ) {
+        getDbErrorSpans().add(this);
+      }
+      return origAddEvent.call(this, name, attributesOrStartTime, startTime);
+    };
+  }
+  if (
+    typeof spanProto.recordException === 'function' &&
+    !spanProto[SPAN_RECORD_EXCEPTION_PATCHED_KEY]
+  ) {
+    const origRecordException = spanProto.recordException;
+    spanProto[SPAN_RECORD_EXCEPTION_PATCHED_KEY] = true;
+    spanProto.recordException = function patchedRecordException(
+      exception: api.Exception,
+      time?: api.TimeInput,
+    ): void {
+      const recording = !this.isRecording || this.isRecording();
+      const isDbErr = recording && isDbExceptionObject(exception);
+      const prevLastEvent =
+        isDbErr && Array.isArray(this.events) && this.events.length > 0
+          ? this.events[this.events.length - 1]
+          : undefined;
+      const prevDropped =
+        isDbErr && typeof this.droppedEventsCount === 'number'
+          ? this.droppedEventsCount
+          : 0;
+      const result = origRecordException.call(this, exception, time);
+      if (isDbErr) {
+        const lastEvent =
+          Array.isArray(this.events) && this.events.length > 0
+            ? this.events[this.events.length - 1]
+            : undefined;
+        const eventPushed =
+          lastEvent !== undefined &&
+          lastEvent !== prevLastEvent &&
+          lastEvent.name === 'exception';
+        if (eventPushed) {
+          getDbErrorEvents().add(lastEvent);
+        }
+        const eventDropped =
+          typeof this.droppedEventsCount === 'number' &&
+          this.droppedEventsCount > prevDropped;
+        if (eventPushed || eventDropped) {
+          getDbErrorSpans().add(this);
+        }
+      }
+      return result;
+    };
+  }
 }
 
 installDbErrorEventTracker();
