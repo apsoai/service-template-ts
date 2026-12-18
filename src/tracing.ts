@@ -328,11 +328,18 @@ function getInstrumentationScopeName(span: ReadableSpan): string {
   );
 }
 
-function isDatabaseSpan(span: ReadableSpan): boolean {
-  for (const key of Object.keys(span.attributes)) {
+function hasDbAttributes(attributes: Attributes): boolean {
+  for (const key of Object.keys(attributes)) {
     if (key.startsWith('db.')) return true;
   }
-  return DB_INSTRUMENTATION_PATTERN.test(getInstrumentationScopeName(span));
+  return false;
+}
+
+function isDatabaseSpan(span: ReadableSpan): boolean {
+  return (
+    hasDbAttributes(span.attributes) ||
+    DB_INSTRUMENTATION_PATTERN.test(getInstrumentationScopeName(span))
+  );
 }
 
 function isMysqlSpan(span: ReadableSpan): boolean {
@@ -424,6 +431,47 @@ function isDbErrorEventAttributes(attrs: Attributes): boolean {
   if (!hasType && isFallbackDbErrorMessage(message)) {
     return true;
   }
+  return false;
+}
+
+function isDbErrorAttributes(attrs: Attributes): boolean {
+  let hasErrorType = false;
+  for (const key of ERROR_NAME_ATTRIBUTES) {
+    const rawErrorType = attrs[key];
+    if (typeof rawErrorType === 'string' && rawErrorType.trim().length > 0) {
+      hasErrorType = true;
+      const allowLowercasePgError = key !== 'error.type';
+      if (isDbErrorTypeName(rawErrorType, allowLowercasePgError)) {
+        return true;
+      }
+    }
+  }
+
+  const rawStack = attrs['exception.stacktrace'];
+  if (typeof rawStack === 'string') {
+    const stackErrorName = extractErrorNameFromStack(rawStack);
+    if (stackErrorName && isDbErrorTypeName(stackErrorName, true)) {
+      return true;
+    }
+    if (isTopFrameFromDbDriver(rawStack)) {
+      return true;
+    }
+  }
+
+  for (const key of ERROR_MESSAGE_ATTRIBUTES) {
+    if (isUnambiguousDbErrorMessage(attrs[key])) {
+      return true;
+    }
+  }
+
+  if (!hasErrorType) {
+    for (const key of ERROR_MESSAGE_ATTRIBUTES) {
+      if (isFallbackDbErrorMessage(attrs[key])) {
+        return true;
+      }
+    }
+  }
+
   return false;
 }
 
@@ -554,12 +602,16 @@ function redactEvents(events: TimedEvent[], isDb: boolean): TimedEvent[] {
   return changed ? cleaned : events;
 }
 
-function redactLinks(links: Link[], stripErrors: boolean): Link[] {
+function redactLinks(links: Link[], isDb: boolean): Link[] {
   if (!links || links.length === 0) return links;
   let changed = false;
   const cleaned = links.map((link) => {
     if (!link.attributes) return link;
-    const nextAttrs = redactAttributes(link.attributes, stripErrors);
+    const stripLinkErrors =
+      isDb ||
+      hasDbAttributes(link.attributes) ||
+      isDbErrorAttributes(link.attributes);
+    const nextAttrs = redactAttributes(link.attributes, stripLinkErrors);
     if (nextAttrs === link.attributes) return link;
     changed = true;
     return { ...link, attributes: nextAttrs };
@@ -622,7 +674,7 @@ function redactSpan(span: ReadableSpan): ReadableSpan {
   const nextAttributes = redactAttributes(span.attributes, stripErrors);
   const nextStatus = stripErrors ? redactStatus(span.status) : span.status;
   const nextEvents = redactEvents(span.events, isDb);
-  const nextLinks = redactLinks(span.links, stripErrors);
+  const nextLinks = redactLinks(span.links, isDb);
   const nextName = isDb ? sanitizeDbSpanName(span) : span.name;
 
   const descriptors: PropertyDescriptorMap = {};

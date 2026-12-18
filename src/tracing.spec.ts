@@ -1970,5 +1970,93 @@ describe('tracing SQL statement redaction', () => {
       expect(otlpJson).toContain('rollback warning');
       await provider.shutdown();
     });
+
+    it('redacts DB error details on links of non-DB spans while preserving unrelated non-DB link errors', async () => {
+      const { mem, provider, rawSpans } = setupWrappedPipeline();
+      const httpTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-http',
+      );
+
+      const linkedCtx = {
+        traceId: 'abcdef0123456789abcdef0123456789',
+        spanId: 'abcdef0123456789',
+        traceFlags: 1,
+      };
+
+      const httpSpan = httpTracer.startSpan('POST /api/sync', {
+        attributes: { 'http.route': '/api/sync' },
+        links: [
+          {
+            context: linkedCtx,
+            attributes: {
+              'link.role': 'db-failure',
+              'exception.type': 'QueryFailedError',
+              'exception.message':
+                'Key (email)=(alice@example.com) already exists',
+              'exception.stacktrace':
+                'QueryFailedError: Key (email)=(alice@example.com) already exists\n    at QueryRunner.query',
+            },
+          },
+          {
+            context: linkedCtx,
+            attributes: {
+              'link.role': 'db-op',
+              'db.system': 'postgresql',
+              'exception.message': 'secret db error for bob@example.com',
+            },
+          },
+          {
+            context: linkedCtx,
+            attributes: {
+              'link.role': 'upstream-retry',
+              'exception.type': 'Error',
+              'exception.message': 'upstream timeout',
+              'exception.stacktrace': 'Error: upstream timeout\n    at handler',
+            },
+          },
+        ],
+      });
+      httpSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(1);
+      expect(exported[0].links).toHaveLength(3);
+
+      // Link 0 (QueryFailedError): message and stacktrace stripped, type and role kept
+      expect(exported[0].links[0].attributes).toEqual({
+        'link.role': 'db-failure',
+        'exception.type': 'QueryFailedError',
+      });
+
+      // Link 1 (db.* attributes): exception.message stripped, db.system and role kept
+      expect(exported[0].links[1].attributes).toEqual({
+        'link.role': 'db-op',
+        'db.system': 'postgresql',
+      });
+
+      // Link 2 (unrelated non-DB error): preserved intact
+      expect(exported[0].links[2].attributes).toEqual({
+        'link.role': 'upstream-retry',
+        'exception.type': 'Error',
+        'exception.message': 'upstream timeout',
+        'exception.stacktrace': 'Error: upstream timeout\n    at handler',
+      });
+
+      // Original link attributes were not mutated
+      expect(rawSpans[0].links[0].attributes?.['exception.message']).toContain(
+        'alice@example.com',
+      );
+      expect(rawSpans[0].links[1].attributes?.['exception.message']).toContain(
+        'bob@example.com',
+      );
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).not.toContain('bob@example.com');
+      expect(otlpJson).toContain('upstream timeout');
+      await provider.shutdown();
+    });
   });
 });
