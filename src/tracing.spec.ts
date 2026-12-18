@@ -12,6 +12,7 @@ import {
 } from 'typeorm';
 import * as typeorm from 'typeorm';
 import { DatabaseError as PgDatabaseError } from 'pg';
+import { TypeOrmCrudService } from '@apso/crud-typeorm';
 import { isSqlCaptureEnabled, wrapTraceExporter } from './tracing';
 
 const { SpanStatusCode } = api;
@@ -1426,12 +1427,12 @@ describe('tracing SQL statement redaction', () => {
       expect(exported[0].droppedEventsCount).toBe(1);
       expect(exported[0].status.message).toBeUndefined();
       expect(exported[0].events).toHaveLength(1);
-      expect(exported[0].events[0].attributes).not.toHaveProperty([
-        'exception.message',
-      ]);
-      expect(exported[0].events[0].attributes).not.toHaveProperty([
-        'exception.stacktrace',
-      ]);
+      expect(exported[0].events[0].attributes?.['exception.message']).toBe(
+        'cleanup failed',
+      );
+      expect(
+        exported[0].events[0].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
       expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
       await provider.shutdown();
     });
@@ -1608,6 +1609,365 @@ describe('tracing SQL statement redaction', () => {
       const otlpJson = serializeToOtlpJson(exported);
       expect(otlpJson).not.toContain('~42');
       expect(otlpJson).not.toContain('|/25');
+      await provider.shutdown();
+    });
+
+    it('strips @apso/crud-typeorm BadRequestException wrapping Postgres 42703 errors while preserving non-DB crud-typeorm errors', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      class UsersService extends TypeOrmCrudService<Record<string, unknown>> {
+        public runQuery<T>(fn: () => Promise<T>): Promise<T> {
+          return (
+            this as unknown as {
+              run: <R>(query: () => Promise<R>, isPostgrest: boolean) => Promise<R>;
+            }
+          ).run(fn, true);
+        }
+      }
+      const svc = new UsersService({} as never);
+
+      // 1. Real TypeOrmCrudService.run() wrapping 42703 standard column -> "Unknown column '...' in query"
+      let err42703Formatted: Error | undefined;
+      try {
+        await svc.runQuery(() =>
+          Promise.reject(
+            Object.assign(new Error('column "secret_col" does not exist'), {
+              code: '42703',
+            }),
+          ),
+        );
+      } catch (e) {
+        err42703Formatted = e as Error;
+      }
+      expect(err42703Formatted?.name).toBe('BadRequestException');
+      expect(err42703Formatted?.message).toBe(
+        "Unknown column 'secret_col' in query",
+      );
+
+      const s1 = nestTracer.startSpan('UsersController.getManyBase', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s1.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: err42703Formatted?.message,
+      });
+      if (err42703Formatted) s1.recordException(err42703Formatted);
+      s1.end();
+
+      // 2. Real TypeOrmCrudService.run() wrapping 42703 raw driver message (non-\w column name)
+      let err42703Raw: Error | undefined;
+      try {
+        await svc.runQuery(() =>
+          Promise.reject(
+            Object.assign(
+              new Error('column "alice@example.com" does not exist'),
+              { code: '42703' },
+            ),
+          ),
+        );
+      } catch (e) {
+        err42703Raw = e as Error;
+      }
+      expect(err42703Raw?.name).toBe('BadRequestException');
+      expect(err42703Raw?.message).toBe(
+        'column "alice@example.com" does not exist',
+      );
+
+      const s2 = nestTracer.startSpan('UsersController.getManyBase', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s2.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: err42703Raw?.message,
+      });
+      if (err42703Raw) s2.recordException(err42703Raw);
+      s2.end();
+
+      // 3. Real TypeOrmCrudService.run() wrapping 42703 arbitrary driver message (caught by run() frame)
+      let err42703Arbitrary: Error | undefined;
+      try {
+        await svc.runQuery(() =>
+          Promise.reject(
+            Object.assign(new Error('cannot resolve alias bob_secret'), {
+              code: '42703',
+            }),
+          ),
+        );
+      } catch (e) {
+        err42703Arbitrary = e as Error;
+      }
+      expect(err42703Arbitrary?.name).toBe('BadRequestException');
+
+      const s3 = nestTracer.startSpan('UsersController.getManyBase', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s3.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: err42703Arbitrary?.message,
+      });
+      if (err42703Arbitrary) s3.recordException(err42703Arbitrary);
+      s3.end();
+
+      // 4. Status-only / stackless wrapped 42703 messages (relation-qualified and alias-qualified)
+      const s4 = nestTracer.startSpan('UsersController.getManyBase', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s4.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'column "carol@example.com" of relation "users" does not exist',
+      });
+      s4.end();
+
+      const s4b = nestTracer.startSpan('UsersController.getManyBase', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s4b.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'column entity."dave@example.com" does not exist',
+      });
+      s4b.end();
+
+      // 5. Non-DB validation BadRequestException from @apso/crud-typeorm (createMany empty bulk) MUST be preserved
+      let errValidation: Error | undefined;
+      try {
+        await svc.createMany({ parsed: {} } as never, { bulk: [] } as never);
+      } catch (e) {
+        errValidation = e as Error;
+      }
+      expect(errValidation?.name).toBe('BadRequestException');
+
+      const s5 = nestTracer.startSpan('UsersController.createManyBase', {
+        attributes: { component: '@nestjs/core' },
+      });
+      s5.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: errValidation?.message,
+      });
+      if (errValidation) s5.recordException(errValidation);
+      s5.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(6);
+
+      for (const dbWrappedSpan of exported.slice(0, 3)) {
+        expect(dbWrappedSpan.status.message).toBeUndefined();
+        expect(dbWrappedSpan.events[0].attributes?.['exception.type']).toBe(
+          'BadRequestException',
+        );
+        expect(dbWrappedSpan.events[0].attributes).not.toHaveProperty([
+          'exception.message',
+        ]);
+        expect(dbWrappedSpan.events[0].attributes).not.toHaveProperty([
+          'exception.stacktrace',
+        ]);
+      }
+      expect(exported[3].status.message).toBeUndefined();
+      expect(exported[4].status.message).toBeUndefined();
+
+      // Non-DB validation error from @apso/crud-typeorm is preserved intact
+      expect(exported[5].status.message).toBe(errValidation?.message);
+      expect(exported[5].events[0].attributes?.['exception.message']).toBe(
+        errValidation?.message,
+      );
+      expect(
+        exported[5].events[0].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('secret_col');
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).not.toContain('bob_secret');
+      expect(otlpJson).not.toContain('carol@example.com');
+      expect(otlpJson).not.toContain('dave@example.com');
+      await provider.shutdown();
+    });
+
+    it('strips SQL attributes from span.links without mutating original spans or links', async () => {
+      const { mem, provider, rawSpans } = setupWrappedPipeline();
+      const httpTracer = provider.getTracer('@opentelemetry/instrumentation-http');
+      const dbTracer = provider.getTracer('synthetic-db');
+
+      const linkedCtx = {
+        traceId: '0123456789abcdef0123456789abcdef',
+        spanId: '0123456789abcdef',
+        traceFlags: 1,
+      };
+      const cleanLinkAttrs = { 'link.role': 'parent-batch' };
+      const dirtyLinkAttrs = {
+        'link.role': 'trigger',
+        'db.statement': "SELECT * FROM users WHERE email = 'alice@example.com'",
+        'db.query.text': "SELECT * FROM users WHERE email = 'alice@example.com'",
+        'db.query.parameter.0': 'alice@example.com',
+        'db.postgresql.values': ['alice@example.com'],
+        'db.postgresql.plan': 'plan_alice',
+        'db.mysql.values': ['alice@example.com'],
+      };
+
+      const httpSpan = httpTracer.startSpan('POST /api/jobs', {
+        attributes: { 'http.route': '/api/jobs' },
+        links: [
+          { context: linkedCtx, attributes: { ...dirtyLinkAttrs } },
+          { context: linkedCtx, attributes: { ...cleanLinkAttrs } },
+        ],
+      });
+      httpSpan.end();
+
+      const dbSpan = dbTracer.startSpan('db.query', {
+        attributes: { 'db.system.name': 'postgresql' },
+        links: [
+          {
+            context: linkedCtx,
+            attributes: {
+              'link.role': 'retry',
+              'db.query.parameter.0': 'bob@example.com',
+              'exception.message': 'Key (email)=(bob@example.com) already exists',
+            },
+          },
+        ],
+      });
+      dbSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+      expect(rawSpans).toHaveLength(2);
+
+      // Exported HTTP span link has SQL attributes stripped, non-SQL preserved
+      expect(exported[0].links).toHaveLength(2);
+      expect(exported[0].links[0].attributes).toEqual({
+        'link.role': 'trigger',
+      });
+      expect(exported[0].links[1].attributes).toEqual({
+        'link.role': 'parent-batch',
+      });
+
+      // Exported DB span link has SQL and error attributes stripped
+      expect(exported[1].links).toHaveLength(1);
+      expect(exported[1].links[0].attributes).toEqual({
+        'link.role': 'retry',
+      });
+
+      // Original spans and links were NOT mutated
+      expect(rawSpans[0].links[0].attributes?.['db.query.parameter.0']).toBe(
+        'alice@example.com',
+      );
+      expect(rawSpans[0].links[0].attributes?.['db.statement']).toContain(
+        'alice@example.com',
+      );
+      expect(rawSpans[1].links[0].attributes?.['db.query.parameter.0']).toBe(
+        'bob@example.com',
+      );
+      expect(rawSpans[1].links[0].attributes?.['exception.message']).toContain(
+        'bob@example.com',
+      );
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).not.toContain('bob@example.com');
+      expect(otlpJson).not.toContain('plan_alice');
+      await provider.shutdown();
+    });
+
+    it('preserves unrelated exception events on a non-DB span that also records a DB error while still redacting all DB span exceptions', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+      const dbTracer = provider.getTracer('synthetic-db');
+
+      const qfe = new QueryFailedError(
+        'INSERT INTO users ...',
+        ['alice@example.com'],
+        new Error('Key (email)=(alice@example.com) already exists'),
+      );
+      const cleanupErr = new Error('cleanup failed');
+
+      // 1. Non-DB span with BOTH a DB error event and an unrelated exception event
+      const nestSpan = nestTracer.startSpan('UsersController.create', {
+        attributes: { component: '@nestjs/core' },
+      });
+      nestSpan.recordException(qfe);
+      nestSpan.setStatus({ code: SpanStatusCode.ERROR, message: qfe.message });
+      nestSpan.recordException(cleanupErr);
+      nestSpan.addEvent('exception', {
+        'exception.type': 'Error',
+        'exception.message': 'rollback warning',
+        'exception.stacktrace': 'Error: rollback warning\n    at handler',
+        'db.query.parameter.0': 'alice@example.com',
+      });
+      nestSpan.end();
+
+      // 2. DB span with a generic Error exception event MUST still redact it
+      const dbSpan = dbTracer.startSpan('db.insert', {
+        attributes: { 'db.system.name': 'postgresql' },
+      });
+      dbSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'secret db failure for bob@example.com',
+      });
+      dbSpan.recordException(new Error('secret db failure for bob@example.com'));
+      dbSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+
+      // Non-DB span: status redacted, DB exception redacted, unrelated exceptions preserved
+      const expNest = exported[0];
+      expect(expNest.status.message).toBeUndefined();
+      expect(expNest.events).toHaveLength(3);
+
+      expect(expNest.events[0].attributes?.['exception.type']).toBe(
+        'QueryFailedError',
+      );
+      expect(expNest.events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(expNest.events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      expect(expNest.events[1].attributes?.['exception.type']).toBe('Error');
+      expect(expNest.events[1].attributes?.['exception.message']).toBe(
+        'cleanup failed',
+      );
+      expect(
+        expNest.events[1].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+
+      // Unrelated exception event with SQL attribute: SQL attribute stripped, error details kept
+      expect(expNest.events[2].attributes?.['exception.message']).toBe(
+        'rollback warning',
+      );
+      expect(expNest.events[2].attributes?.['exception.stacktrace']).toBe(
+        'Error: rollback warning\n    at handler',
+      );
+      expect(expNest.events[2].attributes).not.toHaveProperty([
+        'db.query.parameter.0',
+      ]);
+
+      // DB span: status and exception details remain redacted
+      const expDb = exported[1];
+      expect(expDb.status.message).toBeUndefined();
+      expect(expDb.events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(expDb.events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).not.toContain('bob@example.com');
+      expect(otlpJson).toContain('cleanup failed');
+      expect(otlpJson).toContain('rollback warning');
       await provider.shutdown();
     });
   });

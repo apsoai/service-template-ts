@@ -28,6 +28,7 @@ import {
 } from './utils/service-metadata';
 
 type Attributes = api.Attributes;
+type Link = api.Link;
 type SpanStatus = api.SpanStatus;
 type ExportResult = core.ExportResult;
 type ReadableSpan = tracing.ReadableSpan;
@@ -154,6 +155,10 @@ const UNAMBIGUOUS_DB_ERROR_MESSAGE_PATTERNS = [
   /^Could not find any entity of type "[^"]+" matching:/,
   /^Prepared statements must be unique - '.*' was used for a different statement$/,
   /^Invalid filter value or operator for the column type:/,
+  /^Unknown column '[^']+' in query$/,
+  /^column (?:"(?:[^"]|"")+"|[^\s".]+)(?:\.(?:"(?:[^"]|"")+"|[^\s".]+))*(?: of relation (?:"(?:[^"]|"")+"|[^\s".]+)(?:\.(?:"(?:[^"]|"")+"|[^\s".]+))*| named in key)? does not exist$/i,
+  /^table "(?:[^"]|"")+" does not have a column named "(?:[^"]|"")+"$/i,
+  /^record "(?:[^"]|"")+" has no field "(?:[^"]|"")+"$/i,
 ];
 
 // PostgreSQL constraint error phrases used only when no exception/error type
@@ -166,6 +171,11 @@ const FALLBACK_DB_ERROR_MESSAGE_PATTERNS = [
 
 const DB_DRIVER_FRAME_PATTERN =
   /[\\/]node_modules[\\/](?:pg|pg-protocol|pg-pool|mysql|mysql2|typeorm|knex|@electric-sql[\\/]pglite)[\\/]/;
+// Matches errors re-thrown from @apso/crud-typeorm's TypeOrmCrudService.run()
+// Postgres error wrapper (42703/42883/22*) without matching non-DB validation
+// or NotFoundException throws from other TypeOrmCrudService methods.
+const CRUD_TYPEORM_DB_WRAPPER_FRAME_PATTERN =
+  /^\s+at\s+(?:async\s+)?(?:[\w$]+\.)?run(?:\s+\[as\s+[^\]]+\])?\s+\([^)\r\n]*[\\/]node_modules[\\/]@apso[\\/]crud-typeorm[\\/]/;
 
 const PG_QUERY_PREFIX = 'pg.query:';
 const SAFE_DB_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
@@ -368,7 +378,10 @@ function isTopFrameFromDbDriver(stack: string): boolean {
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
     if (/^\s+at\s+/.test(line)) {
-      return DB_DRIVER_FRAME_PATTERN.test(line);
+      return (
+        DB_DRIVER_FRAME_PATTERN.test(line) ||
+        CRUD_TYPEORM_DB_WRAPPER_FRAME_PATTERN.test(line)
+      );
     }
   }
   return false;
@@ -528,34 +541,30 @@ function redactStatus(status: SpanStatus): SpanStatus {
   return status.message === undefined ? status : { code: status.code };
 }
 
-function redactEvents(
-  events: TimedEvent[],
-  stripErrors: boolean,
-): TimedEvent[] {
+function redactEvents(events: TimedEvent[], isDb: boolean): TimedEvent[] {
   let changed = false;
   const cleaned = events.map((event) => {
     if (!event.attributes) return event;
-    const attrs = event.attributes;
-    const isException = event.name === 'exception';
-    let eventChanged = false;
-    const nextAttrs: Attributes = {};
-    for (const key of Object.keys(attrs)) {
-      if (
-        isSensitiveAttribute(key, stripErrors) ||
-        (stripErrors &&
-          isException &&
-          (key === 'exception.message' || key === 'exception.stacktrace'))
-      ) {
-        eventChanged = true;
-        continue;
-      }
-      nextAttrs[key] = attrs[key];
-    }
-    if (!eventChanged) return event;
+    const stripEventErrors = isDb || isDbErrorEvent(event);
+    const nextAttrs = redactAttributes(event.attributes, stripEventErrors);
+    if (nextAttrs === event.attributes) return event;
     changed = true;
     return { ...event, attributes: nextAttrs };
   });
   return changed ? cleaned : events;
+}
+
+function redactLinks(links: Link[], stripErrors: boolean): Link[] {
+  if (!links || links.length === 0) return links;
+  let changed = false;
+  const cleaned = links.map((link) => {
+    if (!link.attributes) return link;
+    const nextAttrs = redactAttributes(link.attributes, stripErrors);
+    if (nextAttrs === link.attributes) return link;
+    changed = true;
+    return { ...link, attributes: nextAttrs };
+  });
+  return changed ? cleaned : links;
 }
 
 function splitPgQueryName(
@@ -612,7 +621,8 @@ function redactSpan(span: ReadableSpan): ReadableSpan {
 
   const nextAttributes = redactAttributes(span.attributes, stripErrors);
   const nextStatus = stripErrors ? redactStatus(span.status) : span.status;
-  const nextEvents = redactEvents(span.events, stripErrors);
+  const nextEvents = redactEvents(span.events, isDb);
+  const nextLinks = redactLinks(span.links, stripErrors);
   const nextName = isDb ? sanitizeDbSpanName(span) : span.name;
 
   const descriptors: PropertyDescriptorMap = {};
@@ -637,6 +647,14 @@ function redactSpan(span: ReadableSpan): ReadableSpan {
   if (nextEvents !== span.events) {
     descriptors.events = {
       value: nextEvents,
+      enumerable: true,
+      configurable: true,
+    };
+    changed = true;
+  }
+  if (nextLinks !== span.links) {
+    descriptors.links = {
+      value: nextLinks,
       enumerable: true,
       configurable: true,
     };
