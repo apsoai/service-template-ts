@@ -109,6 +109,12 @@ describe('lambda', () => {
   }
 
   afterEach(() => {
+    jest.dontMock('./tracing');
+    jest.dontMock('./app.module.rest');
+    jest.dontMock('@nestjs/core');
+    jest.dontMock('@apso/logging');
+    jest.dontMock('./config/nest-app.config');
+    jest.dontMock('@vendia/serverless-express');
     jest.resetModules();
     jest.clearAllMocks();
   });
@@ -260,5 +266,178 @@ describe('lambda', () => {
     );
     expect(firstResponse).toEqual(firstExpected);
     expect(secondResponse).toEqual(secondExpected);
+  });
+
+  it('destroys an initialized TypeORM DataSource when a later provider throws inside NestFactory.create', async () => {
+    jest.resetModules();
+
+    const { Module } = await import('@nestjs/common');
+    const { TypeOrmModule } = await import('@nestjs/typeorm');
+    const { DataSource } = await import('typeorm');
+    const { initializeTrackedDataSource, isBootstrapAborted } = await import(
+      './config/datasource-lifecycle'
+    );
+
+    const createdDataSources: Array<{
+      id: number;
+      isInitialized: boolean;
+      initialize: jest.Mock;
+      destroy: jest.Mock;
+      manager: Record<string, unknown>;
+    }> = [];
+    let attempt = 0;
+
+    const createFakeDataSource = () => {
+      const id = createdDataSources.length + 1;
+      const ds = {
+        id,
+        isInitialized: false,
+        manager: {},
+        initialize: jest.fn(async function (this: any) {
+          this.isInitialized = true;
+          return this;
+        }),
+        destroy: jest.fn(async function (this: any) {
+          this.isInitialized = false;
+        }),
+      };
+      createdDataSources.push(ds);
+      return ds;
+    };
+
+    @Module({
+      imports: [
+        TypeOrmModule.forRootAsync({
+          useFactory: () => ({
+            type: 'postgres',
+            toRetry: () => !isBootstrapAborted(),
+          }),
+          dataSourceFactory: async () =>
+            initializeTrackedDataSource(createFakeDataSource() as any) as any,
+        }),
+      ],
+      providers: [
+        {
+          provide: 'LATE_PROVIDER',
+          inject: [DataSource],
+          useFactory: (dataSource: { isInitialized: boolean }) => {
+            attempt += 1;
+            expect(dataSource.isInitialized).toBe(true);
+            if (attempt === 1) {
+              throw new Error('Late provider failed during NestFactory.create');
+            }
+            return { ready: true };
+          },
+        },
+      ],
+    })
+    class TestAppModule {}
+
+    const mockServer = jest.fn().mockResolvedValue({ statusCode: 200 });
+    jest.doMock('./tracing', () => ({}));
+    jest.doMock('./app.module.rest', () => ({ AppModule: TestAppModule }));
+    jest.doMock('@apso/logging', () => ({ useApsoLogging: jest.fn() }));
+    jest.doMock('./config/nest-app.config', () => ({
+      configureNestApp: jest.fn().mockResolvedValue(undefined),
+    }));
+    jest.doMock('@vendia/serverless-express', () => ({
+      configure: jest.fn(() => mockServer),
+    }));
+
+    const { bootstrap, handler } = (await import('./lambda')) as any;
+
+    await expect(bootstrap()).rejects.toThrow(
+      'Late provider failed during NestFactory.create',
+    );
+
+    expect(createdDataSources).toHaveLength(1);
+    expect(createdDataSources[0].initialize).toHaveBeenCalledTimes(1);
+    expect(createdDataSources[0].destroy).toHaveBeenCalledTimes(1);
+    expect(createdDataSources[0].isInitialized).toBe(false);
+
+    // Retry via legacy handler in the same process: creates a fresh DataSource
+    // without leaking the previous pool.
+    const response = await handler({ httpMethod: 'GET', path: '/health' }, {});
+    expect(response).toEqual({ statusCode: 200 });
+    expect(createdDataSources).toHaveLength(2);
+    expect(createdDataSources[0].isInitialized).toBe(false);
+    expect(createdDataSources[0].destroy).toHaveBeenCalledTimes(1);
+    expect(createdDataSources[1].isInitialized).toBe(true);
+    expect(createdDataSources[1].destroy).not.toHaveBeenCalled();
+
+    // Clean up the live second DataSource created during the successful boot.
+    await createdDataSources[1].destroy();
+  });
+
+  it('waits for and destroys an in-flight DataSource initialization when a sibling provider throws', async () => {
+    jest.resetModules();
+
+    const { Module } = await import('@nestjs/common');
+    const { TypeOrmModule } = await import('@nestjs/typeorm');
+    const { initializeTrackedDataSource, isBootstrapAborted } = await import(
+      './config/datasource-lifecycle'
+    );
+
+    const initGate = createDeferred<void>();
+    const ds = {
+      isInitialized: false,
+      manager: {},
+      initialize: jest.fn(async function (this: any) {
+        await initGate.promise;
+        this.isInitialized = true;
+        return this;
+      }),
+      destroy: jest.fn(async function (this: any) {
+        await Promise.resolve();
+        this.isInitialized = false;
+      }),
+    };
+
+    @Module({
+      imports: [
+        TypeOrmModule.forRootAsync({
+          useFactory: () => ({
+            type: 'postgres',
+            toRetry: () => !isBootstrapAborted(),
+          }),
+          dataSourceFactory: async () =>
+            initializeTrackedDataSource(ds as any) as any,
+        }),
+      ],
+      providers: [
+        {
+          provide: 'FAILING_SIBLING',
+          useFactory: async () => {
+            await Promise.resolve();
+            throw new Error('Sibling provider failed while DB init in flight');
+          },
+        },
+      ],
+    })
+    class RaceTestAppModule {}
+
+    jest.doMock('./tracing', () => ({}));
+    jest.doMock('./app.module.rest', () => ({ AppModule: RaceTestAppModule }));
+    jest.doMock('@apso/logging', () => ({ useApsoLogging: jest.fn() }));
+    jest.doMock('./config/nest-app.config', () => ({
+      configureNestApp: jest.fn().mockResolvedValue(undefined),
+    }));
+    jest.doMock('@vendia/serverless-express', () => ({
+      configure: jest.fn(() => jest.fn()),
+    }));
+
+    const { bootstrap } = (await import('./lambda')) as any;
+
+    const bootPromise = bootstrap();
+    // Allow sibling failure to trip Promise.all while DB init is still pending,
+    // then resolve DB init and verify the pool is destroyed exactly once.
+    setTimeout(() => initGate.resolve(), 15);
+
+    await expect(bootPromise).rejects.toThrow(
+      'Sibling provider failed while DB init in flight',
+    );
+    expect(ds.initialize).toHaveBeenCalledTimes(1);
+    expect(ds.destroy).toHaveBeenCalledTimes(1);
+    expect(ds.isInitialized).toBe(false);
   });
 });

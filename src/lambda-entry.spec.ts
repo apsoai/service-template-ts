@@ -185,4 +185,104 @@ describe('lambda-entry ESM entrypoint', () => {
       expect(response.body).toBe('I am up!');
     });
   });
+
+  it('destroys in-memory TypeORM DataSource when NestFactory.create fails after DB connect and allows retry', () => {
+    execFileSync('npm', ['run', 'build'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+
+    const distAppModulePath = path.join(repoRoot, 'dist', 'app.module.rest.js');
+    const distLambdaPath = path.join(repoRoot, 'dist', 'lambda.js');
+
+    withTempDir('lambda-pglite-cleanup-', (tmpDir) => {
+      const outPath = path.join(tmpDir, 'result.json');
+      const script = [
+        'import "reflect-metadata";',
+        'import fs from "node:fs";',
+        'import { createRequire } from "node:module";',
+        'const require = createRequire(import.meta.url);',
+        'const { DataSource } = require("typeorm");',
+        'const { PGliteInstance } = require("typeorm-pglite/dist/pglite-instance");',
+        'const { AppModule } = require(process.env.APP_MODULE_PATH);',
+        'const { handler } = require(process.env.LAMBDA_PATH);',
+        'const seenDataSources = [];',
+        'let attempts = 0;',
+        'const existingProviders = Reflect.getMetadata("providers", AppModule) || [];',
+        'Reflect.defineMetadata("providers", [',
+        '  ...existingProviders,',
+        '  {',
+        '    provide: "CODEX_REPRO_PROVIDER",',
+        '    inject: [DataSource],',
+        '    useFactory: (ds) => {',
+        '      attempts += 1;',
+        '      seenDataSources.push(ds);',
+        '      if (!ds.isInitialized) {',
+        '        throw new Error("Expected DataSource to be initialized before late provider runs");',
+        '      }',
+        '      if (attempts === 1) {',
+        '        throw new Error("Injected provider failure after TypeORM connect");',
+        '      }',
+        '      return { ok: true };',
+        '    },',
+        '  },',
+        '], AppModule);',
+        'const event = { httpMethod: "GET", path: "/health", headers: {}, requestContext: { identity: {} } };',
+        'const context = { awsRequestId: "ctx-repro" };',
+        'let firstError = null;',
+        'try {',
+        '  await handler(event, context);',
+        '} catch (err) {',
+        '  firstError = err?.message || String(err);',
+        '}',
+        'const firstDsInitializedAfterFailure = seenDataSources[0]?.isInitialized;',
+        'const pgliteOpenAfterFailure = Boolean(PGliteInstance.instance);',
+        'const response = await handler(event, context);',
+        'const result = {',
+        '  firstError,',
+        '  firstDsInitializedAfterFailure,',
+        '  pgliteOpenAfterFailure,',
+        '  seenCount: seenDataSources.length,',
+        '  distinctDataSources: seenDataSources[0] !== seenDataSources[1],',
+        '  firstDsInitializedAfterRetry: seenDataSources[0]?.isInitialized,',
+        '  secondDsInitializedAfterRetry: seenDataSources[1]?.isInitialized,',
+        '  responseStatusCode: response.statusCode,',
+        '  responseBody: response.body,',
+        '};',
+        'if (seenDataSources[1]?.isInitialized) {',
+        '  await seenDataSources[1].destroy();',
+        '}',
+        'fs.writeFileSync(process.env.OUT_PATH, JSON.stringify(result));',
+        'process.exit(0);',
+      ].join('\n');
+
+      const result = runNodeEsm(script, {
+        APP_MODULE_PATH: distAppModulePath,
+        LAMBDA_PATH: distLambdaPath,
+        OUT_PATH: outPath,
+        DATABASE_TYPE: 'pglite',
+        DATABASE_INSTALL_EXTENSIONS: 'false',
+        APSO_TELEMETRY: 'off',
+      });
+
+      if (result.status !== 0) {
+        throw new Error(
+          `PGlite cleanup test failed (status=${result.status}): ${result.stderr || result.stdout}`,
+        );
+      }
+
+      const parsed = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+      expect(parsed).toEqual({
+        firstError: 'Injected provider failure after TypeORM connect',
+        firstDsInitializedAfterFailure: false,
+        pgliteOpenAfterFailure: false,
+        seenCount: 2,
+        distinctDataSources: true,
+        firstDsInitializedAfterRetry: false,
+        secondDsInitializedAfterRetry: true,
+        responseStatusCode: 200,
+        responseBody: 'I am up!',
+      });
+    });
+  });
 });

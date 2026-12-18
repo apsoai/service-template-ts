@@ -7,6 +7,7 @@ import { NestFactory } from '@nestjs/core';
 import { useApsoLogging } from '@apso/logging';
 import { AppModule } from './app.module.rest';
 import { configureNestApp } from './config/nest-app.config';
+import { runWithDataSourceCleanup } from './config/datasource-lifecycle';
 
 export type LambdaHandler = (event: any, context: any) => Promise<any>;
 
@@ -14,31 +15,33 @@ let cachedServer: LambdaHandler | undefined;
 let bootstrapPromise: Promise<LambdaHandler> | undefined;
 
 async function createServer(): Promise<LambdaHandler> {
-  let nestApp: INestApplication | undefined;
-  try {
-    nestApp = await NestFactory.create(AppModule, {
-      bufferLogs: true,
-      abortOnError: false,
-    });
-    // One JSON line per request with who called, and a request id on every line.
-    useApsoLogging(nestApp);
-    await configureNestApp(nestApp);
-    await nestApp.init();
-    cachedServer = serverlessExpress({
-      app: nestApp.getHttpAdapter().getInstance(),
-    }) as unknown as LambdaHandler;
-    return cachedServer;
-  } catch (error) {
-    cachedServer = undefined;
-    if (typeof nestApp?.close === 'function') {
-      try {
-        await nestApp.close();
-      } catch {
-        // Best-effort cleanup; preserve the original initialization error.
+  return runWithDataSourceCleanup(async () => {
+    let nestApp: INestApplication | undefined;
+    try {
+      nestApp = await NestFactory.create(AppModule, {
+        bufferLogs: true,
+        abortOnError: false,
+      });
+      // One JSON line per request with who called, and a request id on every line.
+      useApsoLogging(nestApp);
+      await configureNestApp(nestApp);
+      await nestApp.init();
+      cachedServer = serverlessExpress({
+        app: nestApp.getHttpAdapter().getInstance(),
+      }) as unknown as LambdaHandler;
+      return cachedServer;
+    } catch (error) {
+      cachedServer = undefined;
+      if (typeof nestApp?.close === 'function') {
+        try {
+          await nestApp.close();
+        } catch {
+          // Best-effort cleanup; preserve the original initialization error.
+        }
       }
+      throw error;
     }
-    throw error;
-  }
+  });
 }
 
 export function bootstrap(): Promise<LambdaHandler> {
