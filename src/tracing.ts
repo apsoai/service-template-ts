@@ -408,37 +408,25 @@ function isFallbackDbErrorMessage(message: unknown): boolean {
   );
 }
 
-function isDbErrorEventAttributes(attrs: Attributes): boolean {
-  if (hasDbAttributes(attrs)) {
-    return true;
-  }
-  const rawType = attrs['exception.type'];
-  const hasType = typeof rawType === 'string' && rawType.trim().length > 0;
-  if (hasType && isDbErrorTypeName(rawType, true)) {
-    return true;
-  }
-  const rawStack = attrs['exception.stacktrace'];
-  if (typeof rawStack === 'string') {
-    const stackErrorName = extractErrorNameFromStack(rawStack);
-    if (stackErrorName && isDbErrorTypeName(stackErrorName, true)) {
+function hasErrorNameAttribute(attrs: Attributes): boolean {
+  for (const key of ERROR_NAME_ATTRIBUTES) {
+    const raw = attrs[key];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
       return true;
     }
-    if (isTopFrameFromDbDriver(rawStack)) {
-      return true;
-    }
-  }
-  const message = attrs['exception.message'];
-  if (isUnambiguousDbErrorMessage(message)) {
-    return true;
-  }
-  if (!hasType && isFallbackDbErrorMessage(message)) {
-    return true;
   }
   return false;
 }
 
-function isDbErrorAttributes(attrs: Attributes): boolean {
-  let hasErrorType = false;
+function isDbErrorAttributes(
+  attrs: Attributes,
+  hasExternalErrorType = false,
+): boolean {
+  if (hasDbAttributes(attrs)) {
+    return true;
+  }
+
+  let hasErrorType = hasExternalErrorType;
   for (const key of ERROR_NAME_ATTRIBUTES) {
     const rawErrorType = attrs[key];
     if (typeof rawErrorType === 'string' && rawErrorType.trim().length > 0) {
@@ -480,7 +468,7 @@ function isDbErrorAttributes(attrs: Attributes): boolean {
 
 function isDbErrorEvent(event: TimedEvent): boolean {
   if (event.name !== 'exception' || !event.attributes) return false;
-  return isDbErrorEventAttributes(event.attributes);
+  return isDbErrorAttributes(event.attributes);
 }
 
 function hasPropagatedDbError(span: ReadableSpan): boolean {
@@ -492,55 +480,20 @@ function hasPropagatedDbError(span: ReadableSpan): boolean {
     return true;
   }
 
-  let hasAttrErrorType = false;
-  for (const key of ERROR_NAME_ATTRIBUTES) {
-    const rawErrorType = span.attributes[key];
-    if (typeof rawErrorType === 'string' && rawErrorType.trim().length > 0) {
-      hasAttrErrorType = true;
-      const allowLowercasePgError = key !== 'error.type';
-      if (isDbErrorTypeName(rawErrorType, allowLowercasePgError)) {
-        return true;
-      }
-    }
+  const hasEventErrorType = exceptionEvents.some(
+    (e) => e.attributes !== undefined && hasErrorNameAttribute(e.attributes),
+  );
+  if (isDbErrorAttributes(span.attributes, hasEventErrorType)) {
+    return true;
   }
-
-  const rawAttrStack = span.attributes['exception.stacktrace'];
-  if (typeof rawAttrStack === 'string') {
-    const stackErrorName = extractErrorNameFromStack(rawAttrStack);
-    if (stackErrorName && isDbErrorTypeName(stackErrorName, true)) {
-      return true;
-    }
-    if (isTopFrameFromDbDriver(rawAttrStack)) {
-      return true;
-    }
-  }
-
-  const hasExceptionType =
-    hasAttrErrorType ||
-    exceptionEvents.some(
-      (e) =>
-        typeof e.attributes?.['exception.type'] === 'string' &&
-        e.attributes['exception.type'].trim().length > 0,
-    );
 
   if (isUnambiguousDbErrorMessage(span.status.message)) {
     return true;
   }
-  for (const key of ERROR_MESSAGE_ATTRIBUTES) {
-    if (isUnambiguousDbErrorMessage(span.attributes[key])) {
-      return true;
-    }
-  }
-
-  if (!hasExceptionType) {
-    if (isFallbackDbErrorMessage(span.status.message)) {
-      return true;
-    }
-    for (const key of ERROR_MESSAGE_ATTRIBUTES) {
-      if (isFallbackDbErrorMessage(span.attributes[key])) {
-        return true;
-      }
-    }
+  const hasErrorType =
+    hasEventErrorType || hasErrorNameAttribute(span.attributes);
+  if (!hasErrorType && isFallbackDbErrorMessage(span.status.message)) {
+    return true;
   }
   return false;
 }
@@ -578,7 +531,7 @@ function installDbErrorEventTracker(): void {
       typeof attributesOrStartTime === 'object' &&
       !Array.isArray(attributesOrStartTime) &&
       !(attributesOrStartTime instanceof Date) &&
-      isDbErrorEventAttributes(attributesOrStartTime as Attributes)
+      isDbErrorAttributes(attributesOrStartTime as Attributes)
     ) {
       getDbErrorSpans().add(this);
     }
@@ -610,10 +563,7 @@ function redactLinks(links: Link[], isDb: boolean): Link[] {
   let changed = false;
   const cleaned = links.map((link) => {
     if (!link.attributes) return link;
-    const stripLinkErrors =
-      isDb ||
-      hasDbAttributes(link.attributes) ||
-      isDbErrorAttributes(link.attributes);
+    const stripLinkErrors = isDb || isDbErrorAttributes(link.attributes);
     const nextAttrs = redactAttributes(link.attributes, stripLinkErrors);
     if (nextAttrs === link.attributes) return link;
     changed = true;

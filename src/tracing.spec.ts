@@ -2087,5 +2087,73 @@ describe('tracing SQL statement redaction', () => {
       expect(serializeToOtlpJson(exported)).not.toContain('alice@example.com');
       await provider.shutdown();
     });
+
+    it('redacts exception details and status message when an exception event carries error.type SQLSTATE alongside exception.type Error', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+      const httpTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-http',
+      );
+
+      const dbErrSpan = nestTracer.startSpan('UsersController.getById', {
+        attributes: { component: '@nestjs/core' },
+      });
+      dbErrSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'invalid input syntax for type uuid: "alice@example.com"',
+      });
+      dbErrSpan.addEvent('exception', {
+        'error.type': '22P02',
+        'exception.type': 'Error',
+        'exception.message':
+          'invalid input syntax for type uuid: "alice@example.com"',
+        'exception.stacktrace':
+          'Error: invalid input syntax for type uuid: "alice@example.com"\n    at UsersController.getById',
+      });
+      dbErrSpan.end();
+
+      // Ensure lowercase error.type: 'error' on a non-DB exception event is NOT misclassified
+      const httpSpan = httpTracer.startSpan('GET /api/orders', {
+        attributes: { 'http.route': '/api/orders' },
+      });
+      httpSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'upstream timeout',
+      });
+      httpSpan.addEvent('exception', {
+        'error.type': 'error',
+        'exception.type': 'Error',
+        'exception.message': 'upstream timeout',
+        'exception.stacktrace': 'Error: upstream timeout\n    at handler',
+      });
+      httpSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+
+      expect(exported[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes).toEqual({
+        'error.type': '22P02',
+        'exception.type': 'Error',
+      });
+
+      expect(exported[1].status.message).toBe('upstream timeout');
+      expect(exported[1].events[0].attributes).toEqual({
+        'error.type': 'error',
+        'exception.type': 'Error',
+        'exception.message': 'upstream timeout',
+        'exception.stacktrace': 'Error: upstream timeout\n    at handler',
+      });
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).toContain('upstream timeout');
+      await provider.shutdown();
+    });
   });
 });
