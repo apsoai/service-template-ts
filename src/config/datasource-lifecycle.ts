@@ -67,12 +67,6 @@ function trackSharedSingletonTeardown<T>(run: Promise<T>): Promise<T> {
   return run;
 }
 
-async function waitForSharedSingletonTeardowns(): Promise<void> {
-  while (inFlightSharedSingletonTeardowns.size > 0) {
-    await Promise.allSettled([...inFlightSharedSingletonTeardowns]);
-  }
-}
-
 function isSharedPgliteDataSource(dataSource: DestroyableDataSource): boolean {
   const poolCtor =
     dataSource.options?.driver?.Pool ?? dataSource.driver?.postgres?.Pool;
@@ -270,9 +264,11 @@ export async function initializeTrackedDataSource<
   const isSharedSingleton =
     options?.sharedSingleton ?? isSharedPgliteDataSource(dataSource);
   if (isSharedSingleton) {
-    await waitForSharedSingletonTeardowns();
-    if (scope?.aborted) {
-      throw new Error('Bootstrap aborted before DataSource initialization');
+    while (inFlightSharedSingletonTeardowns.size > 0) {
+      await Promise.allSettled(Array.from(inFlightSharedSingletonTeardowns));
+      if (scope?.aborted) {
+        throw new Error('Bootstrap aborted before DataSource initialization');
+      }
     }
   }
 

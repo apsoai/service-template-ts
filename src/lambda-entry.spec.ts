@@ -776,4 +776,144 @@ describe('lambda-entry ESM entrypoint', () => {
       });
     });
   });
+
+  it('registers PGlite retry ownership synchronously before a next-microtask detached cleanup can close it', () => {
+    execFileSync('npm', ['run', 'build'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+
+    const distAppModulePath = path.join(repoRoot, 'dist', 'app.module.rest.js');
+    const distOrmConfigPath = path.join(repoRoot, 'dist', 'orm.config.js');
+    const distLambdaPath = path.join(repoRoot, 'dist', 'lambda.js');
+
+    withTempDir('lambda-pglite-microtask-turn-', (tmpDir) => {
+      const outPath = path.join(tmpDir, 'result.json');
+      const script = [
+        'import "reflect-metadata";',
+        'import fs from "node:fs";',
+        'import { createRequire } from "node:module";',
+        'const require = createRequire(import.meta.url);',
+        'const { DataSource } = require("typeorm");',
+        'const { PGliteInstance } = require("typeorm-pglite/dist/pglite-instance");',
+        'let releaseStalledMetadata;',
+        'const stalledMetadataGate = new Promise((resolve) => { releaseStalledMetadata = resolve; });',
+        'let notifyMetadataReached;',
+        'const metadataReached = new Promise((resolve) => { notifyMetadataReached = resolve; });',
+        'let stallFirstBuildMetadatas = true;',
+        'const origBuildMetadatas = DataSource.prototype.buildMetadatas;',
+        'DataSource.prototype.buildMetadatas = async function (...args) {',
+        '  if (stallFirstBuildMetadatas) {',
+        '    stallFirstBuildMetadatas = false;',
+        '    notifyMetadataReached();',
+        '    await stalledMetadataGate;',
+        '  }',
+        '  return origBuildMetadatas.apply(this, args);',
+        '};',
+        'let closeCallsDuringRace = 0;',
+        'let raceActive = true;',
+        'const origClose = PGliteInstance.close.bind(PGliteInstance);',
+        'PGliteInstance.close = async () => {',
+        '  if (raceActive) {',
+        '    closeCallsDuringRace += 1;',
+        '  }',
+        '  return origClose();',
+        '};',
+        'const ormConfigMod = require(process.env.ORM_CONFIG_PATH);',
+        'const origDataSourceFactory = ormConfigMod.typeOrmAsyncConfig.dataSourceFactory;',
+        'let factoryCalls = 0;',
+        'ormConfigMod.typeOrmAsyncConfig.dataSourceFactory = (options) => {',
+        '  factoryCalls += 1;',
+        '  if (factoryCalls === 2) {',
+        '    // Queue attempt 1\'s detached cleanup on the very next microtask in the',
+        '    // exact same synchronous turn that attempt 2 calls initializeTrackedDataSource.',
+        '    releaseStalledMetadata();',
+        '  }',
+        '  return origDataSourceFactory(options);',
+        '};',
+        'const { AppModule } = require(process.env.APP_MODULE_PATH);',
+        'let siblingAttempts = 0;',
+        'let liveDataSource = null;',
+        'const existingProviders = Reflect.getMetadata("providers", AppModule) || [];',
+        'Reflect.defineMetadata("providers", [',
+        '  ...existingProviders,',
+        '  {',
+        '    provide: "MICROTASK_SIBLING_FAILURE",',
+        '    useFactory: async () => {',
+        '      siblingAttempts += 1;',
+        '      if (siblingAttempts === 1) {',
+        '        await metadataReached;',
+        '        throw new Error("Sibling failed before microtask handoff");',
+        '      }',
+        '      return { ok: true };',
+        '    },',
+        '  },',
+        '  {',
+        '    provide: "CAPTURE_MICROTASK_LIVE_DS",',
+        '    inject: [DataSource],',
+        '    useFactory: (ds) => {',
+        '      liveDataSource = ds;',
+        '      return { captured: true };',
+        '    },',
+        '  },',
+        '], AppModule);',
+        'const { handler } = require(process.env.LAMBDA_PATH);',
+        'const event = { httpMethod: "GET", path: "/health", headers: {}, requestContext: { identity: {} } };',
+        'const context = { awsRequestId: "ctx-microtask-turn" };',
+        'let firstError = null;',
+        'try {',
+        '  await handler(event, context);',
+        '} catch (err) {',
+        '  firstError = err?.message || String(err);',
+        '}',
+        'const response = await handler(event, context);',
+        'await new Promise((r) => setTimeout(r, 40));',
+        'await liveDataSource.query("CREATE TABLE codex_microtask_race (id INT, label TEXT)");',
+        'await liveDataSource.query("INSERT INTO codex_microtask_race (id, label) VALUES (99, \'zero-yield\')");',
+        'const rows = await liveDataSource.query("SELECT id, label FROM codex_microtask_race");',
+        'raceActive = false;',
+        'const result = {',
+        '  firstError,',
+        '  closeCallsDuringRace,',
+        '  responseStatusCode: response.statusCode,',
+        '  responseBody: response.body,',
+        '  pgliteStillOpen: Boolean(PGliteInstance.instance),',
+        '  liveDsStillInitialized: Boolean(liveDataSource?.isInitialized),',
+        '  rows,',
+        '};',
+        'if (liveDataSource?.isInitialized) {',
+        '  await liveDataSource.destroy();',
+        '}',
+        'fs.writeFileSync(process.env.OUT_PATH, JSON.stringify(result));',
+        'process.exit(0);',
+      ].join('\n');
+
+      const result = runNodeEsm(script, {
+        APP_MODULE_PATH: distAppModulePath,
+        ORM_CONFIG_PATH: distOrmConfigPath,
+        LAMBDA_PATH: distLambdaPath,
+        OUT_PATH: outPath,
+        DATABASE_TYPE: 'pglite',
+        DATABASE_INSTALL_EXTENSIONS: 'false',
+        APSO_TELEMETRY: 'off',
+      });
+
+      if (result.status !== 0) {
+        throw new Error(
+          `PGlite microtask-turn test failed (status=${result.status}): ${result.stderr || result.stdout}`,
+        );
+      }
+
+      const parsed = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+      expect(parsed).toEqual({
+        firstError: 'Sibling failed before microtask handoff',
+        closeCallsDuringRace: 0,
+        responseStatusCode: 200,
+        responseBody: 'I am up!',
+        pgliteStillOpen: true,
+        liveDsStillInitialized: true,
+        rows: [{ id: 99, label: 'zero-yield' }],
+      });
+    });
+  });
 });
