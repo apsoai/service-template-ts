@@ -87,6 +87,37 @@ function releaseSharedOwner(owner?: SharedSingletonOwner): void {
   activeSharedSingletons.delete(owner);
 }
 
+function guardSharedSingletonTeardown(
+  dataSource: DestroyableDataSource,
+  sharedOwner?: SharedSingletonOwner,
+): void {
+  const originalDestroy = dataSource.destroy.bind(dataSource);
+  dataSource.destroy = async () => {
+    if (hasOtherActiveSharedSingleton(sharedOwner)) {
+      try {
+        dataSource.isInitialized = false;
+      } catch {
+        // Ignore if isInitialized is read-only.
+      }
+      return dataSource;
+    }
+    releaseSharedOwner(sharedOwner);
+    return originalDestroy();
+  };
+
+  if (typeof dataSource.driver?.disconnect === 'function') {
+    const driver = dataSource.driver;
+    const originalDisconnect = driver.disconnect.bind(driver);
+    driver.disconnect = async () => {
+      if (hasOtherActiveSharedSingleton(sharedOwner)) {
+        return;
+      }
+      releaseSharedOwner(sharedOwner);
+      return originalDisconnect();
+    };
+  }
+}
+
 async function cleanupFailedDataSource(
   dataSource: DestroyableDataSource,
 ): Promise<void> {
@@ -218,6 +249,9 @@ export async function initializeTrackedDataSource<
       : undefined;
   if (sharedOwner) {
     activeSharedSingletons.add(sharedOwner);
+  }
+  if (isSharedSingleton) {
+    guardSharedSingletonTeardown(dataSource, sharedOwner);
   }
 
   const initPromise = dataSource.initialize();

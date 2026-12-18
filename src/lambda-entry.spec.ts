@@ -500,4 +500,128 @@ describe('lambda-entry ESM entrypoint', () => {
       });
     });
   });
+
+  it('does not tear down a live retried PGlite database when an earlier stalled boot triggers TypeORM internal this.destroy() on metadata failure', () => {
+    execFileSync('npm', ['run', 'build'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+
+    const distAppModulePath = path.join(repoRoot, 'dist', 'app.module.rest.js');
+    const distLambdaPath = path.join(repoRoot, 'dist', 'lambda.js');
+
+    withTempDir('lambda-pglite-internal-destroy-', (tmpDir) => {
+      const outPath = path.join(tmpDir, 'result.json');
+      const script = [
+        'import "reflect-metadata";',
+        'import fs from "node:fs";',
+        'import { createRequire } from "node:module";',
+        'const require = createRequire(import.meta.url);',
+        'const { DataSource } = require("typeorm");',
+        'const { PGliteInstance } = require("typeorm-pglite/dist/pglite-instance");',
+        'let releaseStalledMetadata;',
+        'const stalledMetadataGate = new Promise((resolve) => { releaseStalledMetadata = resolve; });',
+        'let notifyMetadataReached;',
+        'const metadataReached = new Promise((resolve) => { notifyMetadataReached = resolve; });',
+        'let stallFirstBuildMetadatas = true;',
+        'let metadataErrorThrown = false;',
+        'const origBuildMetadatas = DataSource.prototype.buildMetadatas;',
+        'DataSource.prototype.buildMetadatas = async function (...args) {',
+        '  if (stallFirstBuildMetadatas) {',
+        '    stallFirstBuildMetadatas = false;',
+        '    notifyMetadataReached();',
+        '    await stalledMetadataGate;',
+        '    metadataErrorThrown = true;',
+        '    // Triggers TypeORM internal catch -> await this.destroy() inside DataSource.initialize().',
+        '    throw new Error("Simulated metadata failure after connect");',
+        '  }',
+        '  return origBuildMetadatas.apply(this, args);',
+        '};',
+        'const { AppModule } = require(process.env.APP_MODULE_PATH);',
+        'let siblingAttempts = 0;',
+        'let liveDataSource = null;',
+        'const existingProviders = Reflect.getMetadata("providers", AppModule) || [];',
+        'Reflect.defineMetadata("providers", [',
+        '  ...existingProviders,',
+        '  {',
+        '    provide: "STALLED_METADATA_SIBLING",',
+        '    useFactory: async () => {',
+        '      siblingAttempts += 1;',
+        '      if (siblingAttempts === 1) {',
+        '        await metadataReached;',
+        '        throw new Error("Sibling failed while attempt 1 stalled in buildMetadatas");',
+        '      }',
+        '      return { ok: true };',
+        '    },',
+        '  },',
+        '  {',
+        '    provide: "CAPTURE_LIVE_DS_METADATA",',
+        '    inject: [DataSource],',
+        '    useFactory: (ds) => {',
+        '      liveDataSource = ds;',
+        '      return { captured: true };',
+        '    },',
+        '  },',
+        '], AppModule);',
+        'const { handler } = require(process.env.LAMBDA_PATH);',
+        'const event = { httpMethod: "GET", path: "/health", headers: {}, requestContext: { identity: {} } };',
+        'const context = { awsRequestId: "ctx-internal-destroy" };',
+        'let firstError = null;',
+        'try {',
+        '  await handler(event, context);',
+        '} catch (err) {',
+        '  firstError = err?.message || String(err);',
+        '}',
+        '// Attempt 2 retries and succeeds, creating a table and inserting a row.',
+        'const response = await handler(event, context);',
+        'await liveDataSource.query("CREATE TABLE codex_internal_destroy (id INT, label TEXT)");',
+        'await liveDataSource.query("INSERT INTO codex_internal_destroy (id, label) VALUES (42, \'intact\')");',
+        '// Now let attempt 1 fail inside buildMetadatas(), triggering TypeORM internal this.destroy().',
+        'releaseStalledMetadata();',
+        'await new Promise((r) => setTimeout(r, 60));',
+        '// Attempt 2\'s table and row must still be queryable.',
+        'const rows = await liveDataSource.query("SELECT id, label FROM codex_internal_destroy");',
+        'const result = {',
+        '  firstError,',
+        '  metadataErrorThrown,',
+        '  responseStatusCode: response.statusCode,',
+        '  responseBody: response.body,',
+        '  pgliteStillOpen: Boolean(PGliteInstance.instance),',
+        '  liveDsStillInitialized: Boolean(liveDataSource?.isInitialized),',
+        '  rows,',
+        '};',
+        'if (liveDataSource?.isInitialized) {',
+        '  await liveDataSource.destroy();',
+        '}',
+        'fs.writeFileSync(process.env.OUT_PATH, JSON.stringify(result));',
+        'process.exit(0);',
+      ].join('\n');
+
+      const result = runNodeEsm(script, {
+        APP_MODULE_PATH: distAppModulePath,
+        LAMBDA_PATH: distLambdaPath,
+        OUT_PATH: outPath,
+        DATABASE_TYPE: 'pglite',
+        DATABASE_INSTALL_EXTENSIONS: 'false',
+        APSO_TELEMETRY: 'off',
+      });
+
+      if (result.status !== 0) {
+        throw new Error(
+          `PGlite internal-destroy test failed (status=${result.status}): ${result.stderr || result.stdout}`,
+        );
+      }
+
+      const parsed = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+      expect(parsed).toEqual({
+        firstError: 'Sibling failed while attempt 1 stalled in buildMetadatas',
+        metadataErrorThrown: true,
+        responseStatusCode: 200,
+        responseBody: 'I am up!',
+        pgliteStillOpen: true,
+        liveDsStillInitialized: true,
+        rows: [{ id: 42, label: 'intact' }],
+      });
+    });
+  });
 });
