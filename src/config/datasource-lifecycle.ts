@@ -3,6 +3,9 @@ import { AsyncLocalStorage } from 'async_hooks';
 export interface DestroyableDataSource {
   isInitialized: boolean;
   destroy(): Promise<unknown>;
+  driver?: {
+    disconnect?: () => Promise<unknown>;
+  };
 }
 
 interface TrackedDataSourceEntry {
@@ -18,15 +21,36 @@ interface BootstrapScope {
 
 const bootstrapScopeStorage = new AsyncLocalStorage<BootstrapScope>();
 
+async function cleanupFailedDataSource(
+  dataSource: DestroyableDataSource,
+): Promise<void> {
+  if (dataSource.isInitialized) {
+    try {
+      await dataSource.destroy();
+    } catch {
+      // Best-effort cleanup; preserve the original initialization error.
+    }
+  } else if (typeof dataSource.driver?.disconnect === 'function') {
+    try {
+      await dataSource.driver.disconnect();
+    } catch {
+      // Best-effort cleanup; driver may not have opened a pool yet.
+    }
+  }
+}
+
 async function destroyEntryOnce(entry: TrackedDataSourceEntry): Promise<void> {
   if (!entry.destroyPromise) {
     entry.destroyPromise = (async () => {
+      let initFailed = false;
       try {
         await entry.initPromise;
       } catch {
-        // Ignore initialization failure; check isInitialized below.
+        initFailed = true;
       }
-      if (entry.dataSource.isInitialized) {
+      if (initFailed) {
+        await cleanupFailedDataSource(entry.dataSource);
+      } else if (entry.dataSource.isInitialized) {
         try {
           await entry.dataSource.destroy();
         } catch {
@@ -43,9 +67,10 @@ async function destroyEntryOnce(entry: TrackedDataSourceEntry): Promise<void> {
  * DataSources initialized during `NestFactory.create()` / `nestApp.init()`.
  *
  * If the callback throws before `nestApp` is assigned (for example, a provider
- * throws inside `NestFactory.create()` after TypeORM has already connected),
- * every DataSource initialized within this scope is destroyed before rethrowing
- * so retries cannot leak database connection pools.
+ * throws inside `NestFactory.create()` after TypeORM has already connected, or
+ * a startup query fails inside `dataSource.initialize()` after the driver
+ * opened its pool), every tracked DataSource in this scope is destroyed or
+ * disconnected before rethrowing so retries cannot leak connection pools.
  */
 export async function runWithDataSourceCleanup<T>(
   fn: () => Promise<T>,
@@ -79,8 +104,9 @@ export function isBootstrapAborted(): boolean {
 
 /**
  * Tracks a DataSource created during an active bootstrap scope and awaits its
- * initialization. If the scope is aborted before or during initialization, the
- * DataSource is destroyed (or never initialized) so no pool is leaked.
+ * initialization. If initialization fails after opening a driver pool, or if
+ * the scope is aborted before or during initialization, the DataSource is
+ * destroyed or disconnected so no pool is leaked.
  */
 export async function initializeTrackedDataSource<
   T extends DestroyableDataSource & { initialize(): Promise<T> },
@@ -102,11 +128,16 @@ export async function initializeTrackedDataSource<
   try {
     initialized = await initPromise;
   } catch (error) {
-    if (scope && entry && !dataSource.isInitialized) {
-      const idx = scope.entries.indexOf(entry);
-      if (idx !== -1) {
-        scope.entries.splice(idx, 1);
+    if (entry) {
+      await destroyEntryOnce(entry);
+      if (scope) {
+        const idx = scope.entries.indexOf(entry);
+        if (idx !== -1) {
+          scope.entries.splice(idx, 1);
+        }
       }
+    } else {
+      await cleanupFailedDataSource(dataSource);
     }
     throw error;
   }

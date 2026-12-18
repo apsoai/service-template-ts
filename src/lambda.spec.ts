@@ -440,4 +440,114 @@ describe('lambda', () => {
     expect(ds.destroy).toHaveBeenCalledTimes(1);
     expect(ds.isInitialized).toBe(false);
   });
+
+  it('disconnects a partially opened driver pool when dataSource.initialize fails before isInitialized is set', async () => {
+    jest.resetModules();
+
+    const { Module } = await import('@nestjs/common');
+    const { TypeOrmModule } = await import('@nestjs/typeorm');
+    const { initializeTrackedDataSource } = await import(
+      './config/datasource-lifecycle'
+    );
+
+    const events: string[] = [];
+    let attempt = 0;
+    const createdDataSources: Array<{
+      isInitialized: boolean;
+      initialize: jest.Mock;
+      destroy: jest.Mock;
+      driver: {
+        poolOpen: boolean;
+        disconnect: jest.Mock;
+      };
+      manager: Record<string, unknown>;
+    }> = [];
+
+    const createPartialInitDataSource = () => {
+      attempt += 1;
+      const shouldFailStartupQuery = attempt === 1;
+      const ds = {
+        isInitialized: false,
+        manager: {},
+        driver: {
+          poolOpen: false,
+          disconnect: jest.fn(async function (this: any) {
+            events.push('driver.disconnect');
+            this.poolOpen = false;
+          }),
+        },
+        initialize: jest.fn(async function (this: any) {
+          events.push('driver.connect');
+          this.driver.poolOpen = true;
+          if (shouldFailStartupQuery) {
+            // Simulate SELECT version() failing before DataSource sets isInitialized = true.
+            throw new Error('Startup query SELECT version() failed');
+          }
+          this.isInitialized = true;
+          return this;
+        }),
+        destroy: jest.fn(async function (this: any) {
+          events.push('dataSource.destroy');
+          this.driver.poolOpen = false;
+          this.isInitialized = false;
+        }),
+      };
+      createdDataSources.push(ds);
+      return ds;
+    };
+
+    @Module({
+      imports: [
+        TypeOrmModule.forRootAsync({
+          useFactory: () => ({
+            type: 'postgres',
+            retryAttempts: 1,
+            retryDelay: 0,
+            toRetry: () => false,
+          }),
+          dataSourceFactory: async () =>
+            initializeTrackedDataSource(
+              createPartialInitDataSource() as any,
+            ) as any,
+        }),
+      ],
+    })
+    class PartialInitAppModule {}
+
+    const mockServer = jest.fn().mockResolvedValue({ statusCode: 200 });
+    jest.doMock('./tracing', () => ({}));
+    jest.doMock('./app.module.rest', () => ({
+      AppModule: PartialInitAppModule,
+    }));
+    jest.doMock('@apso/logging', () => ({ useApsoLogging: jest.fn() }));
+    jest.doMock('./config/nest-app.config', () => ({
+      configureNestApp: jest.fn().mockResolvedValue(undefined),
+    }));
+    jest.doMock('@vendia/serverless-express', () => ({
+      configure: jest.fn(() => mockServer),
+    }));
+
+    const { bootstrap, handler } = (await import('./lambda')) as any;
+
+    await expect(bootstrap()).rejects.toThrow(
+      'Startup query SELECT version() failed',
+    );
+
+    expect(createdDataSources).toHaveLength(1);
+    expect(createdDataSources[0].isInitialized).toBe(false);
+    expect(createdDataSources[0].destroy).not.toHaveBeenCalled();
+    expect(createdDataSources[0].driver.disconnect).toHaveBeenCalledTimes(1);
+    expect(createdDataSources[0].driver.poolOpen).toBe(false);
+    expect(events).toEqual(['driver.connect', 'driver.disconnect']);
+
+    // Retry succeeds cleanly with a fresh DataSource and no leaked pool.
+    const response = await handler({ httpMethod: 'GET', path: '/health' }, {});
+    expect(response).toEqual({ statusCode: 200 });
+    expect(createdDataSources).toHaveLength(2);
+    expect(createdDataSources[0].driver.poolOpen).toBe(false);
+    expect(createdDataSources[1].isInitialized).toBe(true);
+    expect(createdDataSources[1].driver.poolOpen).toBe(true);
+
+    await createdDataSources[1].destroy();
+  });
 });

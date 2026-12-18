@@ -285,4 +285,100 @@ describe('lambda-entry ESM entrypoint', () => {
       });
     });
   });
+
+  it('disconnects partially opened PGlite pool when startup SELECT version() fails during dataSource.initialize', () => {
+    execFileSync('npm', ['run', 'build'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+
+    const distOrmConfigPath = path.join(repoRoot, 'dist', 'orm.config.js');
+    const distLambdaPath = path.join(repoRoot, 'dist', 'lambda.js');
+
+    withTempDir('lambda-pglite-startup-query-', (tmpDir) => {
+      const outPath = path.join(tmpDir, 'result.json');
+      const script = [
+        'import "reflect-metadata";',
+        'import fs from "node:fs";',
+        'import { createRequire } from "node:module";',
+        'const require = createRequire(import.meta.url);',
+        'const { PGlitePool } = require("typeorm-pglite/dist/pglite-pool");',
+        'const { PGliteInstance } = require("typeorm-pglite/dist/pglite-instance");',
+        'const ormConfigMod = require(process.env.ORM_CONFIG_PATH);',
+        'const origUseFactory = ormConfigMod.typeOrmAsyncConfig.useFactory;',
+        'ormConfigMod.typeOrmAsyncConfig.useFactory = async (...args) => {',
+        '  const opts = await origUseFactory(...args);',
+        '  return { ...opts, retryAttempts: 1, retryDelay: 0, toRetry: () => false };',
+        '};',
+        'let failVersionOnce = true;',
+        'let pgliteWasOpenDuringVersionQuery = false;',
+        'let poolEndCalls = 0;',
+        'const origQuery = PGlitePool.prototype.query;',
+        'PGlitePool.prototype.query = function (sql, params, cb) {',
+        '  if (failVersionOnce && typeof sql === "string" && /select\\s+version\\(\\)/i.test(sql)) {',
+        '    failVersionOnce = false;',
+        '    pgliteWasOpenDuringVersionQuery = Boolean(PGliteInstance.instance);',
+        '    const callback = typeof params === "function" ? params : cb;',
+        '    const err = new Error("Simulated SELECT version() failure");',
+        '    if (callback) { callback(err, null); return Promise.resolve(); }',
+        '    return Promise.reject(err);',
+        '  }',
+        '  return origQuery.call(this, sql, params, cb);',
+        '};',
+        'const origEnd = PGlitePool.prototype.end;',
+        'PGlitePool.prototype.end = function (cb) {',
+        '  poolEndCalls += 1;',
+        '  return origEnd.call(this, cb);',
+        '};',
+        'const { handler } = require(process.env.LAMBDA_PATH);',
+        'const event = { httpMethod: "GET", path: "/health", headers: {}, requestContext: { identity: {} } };',
+        'const context = { awsRequestId: "ctx-startup-query" };',
+        'let firstError = null;',
+        'try {',
+        '  await handler(event, context);',
+        '} catch (err) {',
+        '  firstError = err?.message || String(err);',
+        '}',
+        'const pgliteOpenAfterFailure = Boolean(PGliteInstance.instance);',
+        'const poolEndCallsAfterFailure = poolEndCalls;',
+        'const response = await handler(event, context);',
+        'const result = {',
+        '  firstError,',
+        '  pgliteWasOpenDuringVersionQuery,',
+        '  pgliteOpenAfterFailure,',
+        '  poolEndCallsAfterFailure,',
+        '  responseStatusCode: response.statusCode,',
+        '  responseBody: response.body,',
+        '};',
+        'await PGliteInstance.close();',
+        'fs.writeFileSync(process.env.OUT_PATH, JSON.stringify(result));',
+        'process.exit(0);',
+      ].join('\n');
+
+      const result = runNodeEsm(script, {
+        ORM_CONFIG_PATH: distOrmConfigPath,
+        LAMBDA_PATH: distLambdaPath,
+        OUT_PATH: outPath,
+        DATABASE_TYPE: 'pglite',
+        DATABASE_INSTALL_EXTENSIONS: 'false',
+        APSO_TELEMETRY: 'off',
+      });
+
+      if (result.status !== 0) {
+        throw new Error(
+          `PGlite startup-query cleanup test failed (status=${result.status}): ${result.stderr || result.stdout}`,
+        );
+      }
+
+      const parsed = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+      expect(parsed).toEqual({
+        firstError: 'Simulated SELECT version() failure',
+        pgliteWasOpenDuringVersionQuery: true,
+        pgliteOpenAfterFailure: false,
+        poolEndCallsAfterFailure: 1,
+        responseStatusCode: 200,
+        responseBody: 'I am up!',
+      });
+    });
+  });
 });
