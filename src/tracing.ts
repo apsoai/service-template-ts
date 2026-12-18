@@ -408,10 +408,21 @@ function isFallbackDbErrorMessage(message: unknown): boolean {
   );
 }
 
+function isSpecificErrorNameAttribute(key: string, value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return false;
+  // Generic OTel `error.type = "error"` does not identify a specific non-DB
+  // error class and must not suppress fallback DB constraint matching.
+  if (key === 'error.type' && trimmed.toLowerCase() === 'error') {
+    return false;
+  }
+  return true;
+}
+
 function hasErrorNameAttribute(attrs: Attributes): boolean {
   for (const key of ERROR_NAME_ATTRIBUTES) {
     const raw = attrs[key];
-    if (typeof raw === 'string' && raw.trim().length > 0) {
+    if (typeof raw === 'string' && isSpecificErrorNameAttribute(key, raw)) {
       return true;
     }
   }
@@ -430,7 +441,9 @@ function isDbErrorAttributes(
   for (const key of ERROR_NAME_ATTRIBUTES) {
     const rawErrorType = attrs[key];
     if (typeof rawErrorType === 'string' && rawErrorType.trim().length > 0) {
-      hasErrorType = true;
+      if (isSpecificErrorNameAttribute(key, rawErrorType)) {
+        hasErrorType = true;
+      }
       const allowLowercasePgError = key !== 'error.type';
       if (isDbErrorTypeName(rawErrorType, allowLowercasePgError)) {
         return true;

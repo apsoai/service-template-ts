@@ -2155,5 +2155,88 @@ describe('tracing SQL statement redaction', () => {
       expect(otlpJson).toContain('upstream timeout');
       await provider.shutdown();
     });
+
+    it('still runs fallback DB constraint redaction when generic error.type is "error", while preserving non-DB errors', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const httpTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-http',
+      );
+
+      // 1a. Exception event with generic error.type: 'error' + PG duplicate-key message -> redacted
+      const eventSpan = httpTracer.startSpan('POST /api/users', {
+        attributes: { 'http.route': '/api/users' },
+      });
+      const dupMsg =
+        'duplicate key value violates unique constraint "users_email_key": Key (email)=(alice@example.com) already exists.';
+      eventSpan.setStatus({ code: SpanStatusCode.ERROR, message: dupMsg });
+      eventSpan.addEvent('exception', {
+        'error.type': 'error',
+        'exception.message': dupMsg,
+        'exception.stacktrace': `Error: ${dupMsg}\n    at UsersController.create`,
+      });
+      eventSpan.end();
+
+      // 1b. Span attributes with generic error.type: 'error' + PG duplicate-key status/message -> redacted
+      const attrSpan = httpTracer.startSpan('POST /api/users', {
+        attributes: {
+          'http.route': '/api/users',
+          'error.type': 'error',
+          'error.message':
+            'duplicate key value violates unique constraint "users_email_key": Key (email)=(bob@example.com) already exists.',
+        },
+      });
+      attrSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message:
+          'duplicate key value violates unique constraint "users_email_key": Key (email)=(bob@example.com) already exists.',
+      });
+      attrSpan.end();
+
+      // 2. HTTP span + exception event with generic error.type: 'error' + non-DB message -> preserved
+      const okSpan = httpTracer.startSpan('GET /api/orders', {
+        attributes: {
+          'http.route': '/api/orders',
+          'error.type': 'error',
+          'error.message': 'upstream timeout',
+        },
+      });
+      okSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: 'upstream timeout',
+      });
+      okSpan.addEvent('exception', {
+        'error.type': 'error',
+        'exception.message': 'upstream timeout',
+        'exception.stacktrace': 'Error: upstream timeout\n    at handler',
+      });
+      okSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(3);
+
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes).toEqual({
+        'error.type': 'error',
+      });
+
+      expect(exported[1].status.message).toBeUndefined();
+      expect(exported[1].attributes).not.toHaveProperty(['error.message']);
+
+      expect(exported[2].status.message).toBe('upstream timeout');
+      expect(exported[2].attributes['error.message']).toBe('upstream timeout');
+      expect(exported[2].events[0].attributes).toEqual({
+        'error.type': 'error',
+        'exception.message': 'upstream timeout',
+        'exception.stacktrace': 'Error: upstream timeout\n    at handler',
+      });
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).not.toContain('bob@example.com');
+      expect(otlpJson).toContain('upstream timeout');
+      await provider.shutdown();
+    });
   });
 });
