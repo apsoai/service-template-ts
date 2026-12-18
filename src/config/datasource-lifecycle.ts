@@ -11,6 +11,7 @@ export interface DestroyableDataSource {
 interface TrackedDataSourceEntry {
   dataSource: DestroyableDataSource;
   initPromise: Promise<unknown>;
+  initSettled: boolean;
   destroyPromise?: Promise<void>;
 }
 
@@ -69,8 +70,10 @@ async function destroyEntryOnce(entry: TrackedDataSourceEntry): Promise<void> {
  * If the callback throws before `nestApp` is assigned (for example, a provider
  * throws inside `NestFactory.create()` after TypeORM has already connected, or
  * a startup query fails inside `dataSource.initialize()` after the driver
- * opened its pool), every tracked DataSource in this scope is destroyed or
- * disconnected before rethrowing so retries cannot leak connection pools.
+ * opened its pool), already-settled DataSources in this scope are destroyed or
+ * disconnected before rethrowing. Any still-pending `initialize()` is detached
+ * for immediate cleanup upon settlement so a stalled DB connect cannot hang
+ * `bootstrap()` or block retries.
  */
 export async function runWithDataSourceCleanup<T>(
   fn: () => Promise<T>,
@@ -91,7 +94,16 @@ export async function runWithDataSourceCleanup<T>(
       scope.aborted = true;
       const tracked = scope.entries.splice(0, scope.entries.length);
       for (const entry of tracked) {
-        await destroyEntryOnce(entry);
+        if (entry.initSettled) {
+          await destroyEntryOnce(entry);
+        } else {
+          // Do not block rethrowing on an unbounded in-flight DB connect;
+          // clean up automatically as soon as it settles.
+          void entry.initPromise.then(
+            () => destroyEntryOnce(entry),
+            () => destroyEntryOnce(entry),
+          );
+        }
       }
       throw error;
     }
@@ -118,7 +130,7 @@ export async function initializeTrackedDataSource<
 
   const initPromise = dataSource.initialize();
   const entry: TrackedDataSourceEntry | undefined = scope
-    ? { dataSource, initPromise }
+    ? { dataSource, initPromise, initSettled: false }
     : undefined;
   if (scope && entry) {
     scope.entries.push(entry);
@@ -129,6 +141,7 @@ export async function initializeTrackedDataSource<
     initialized = await initPromise;
   } catch (error) {
     if (entry) {
+      entry.initSettled = true;
       await destroyEntryOnce(entry);
       if (scope) {
         const idx = scope.entries.indexOf(entry);
@@ -140,6 +153,10 @@ export async function initializeTrackedDataSource<
       await cleanupFailedDataSource(dataSource);
     }
     throw error;
+  }
+
+  if (entry) {
+    entry.initSettled = true;
   }
 
   if (scope?.aborted && entry) {

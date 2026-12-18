@@ -369,7 +369,7 @@ describe('lambda', () => {
     await createdDataSources[1].destroy();
   });
 
-  it('waits for and destroys an in-flight DataSource initialization when a sibling provider throws', async () => {
+  it('rejects promptly without hanging when a sibling provider throws while DataSource.initialize is stalled, allows retry, and destroys the stalled DataSource once it settles', async () => {
     jest.resetModules();
 
     const { Module } = await import('@nestjs/common');
@@ -378,19 +378,38 @@ describe('lambda', () => {
       './config/datasource-lifecycle'
     );
 
-    const initGate = createDeferred<void>();
-    const ds = {
-      isInitialized: false,
-      manager: {},
-      initialize: jest.fn(async function (this: any) {
-        await initGate.promise;
-        this.isInitialized = true;
-        return this;
-      }),
-      destroy: jest.fn(async function (this: any) {
-        await Promise.resolve();
-        this.isInitialized = false;
-      }),
+    const stalledInitGate = createDeferred<void>();
+    const stalledDestroyDone = createDeferred<void>();
+    let attempt = 0;
+    const createdDataSources: Array<{
+      isInitialized: boolean;
+      initialize: jest.Mock;
+      destroy: jest.Mock;
+      manager: Record<string, unknown>;
+    }> = [];
+
+    const createDataSource = () => {
+      const idx = createdDataSources.length;
+      const ds = {
+        isInitialized: false,
+        manager: {},
+        initialize: jest.fn(async function (this: any) {
+          if (idx === 0) {
+            await stalledInitGate.promise;
+          }
+          this.isInitialized = true;
+          return this;
+        }),
+        destroy: jest.fn(async function (this: any) {
+          await Promise.resolve();
+          this.isInitialized = false;
+          if (idx === 0) {
+            stalledDestroyDone.resolve();
+          }
+        }),
+      };
+      createdDataSources.push(ds);
+      return ds;
     };
 
     @Module({
@@ -401,21 +420,26 @@ describe('lambda', () => {
             toRetry: () => !isBootstrapAborted(),
           }),
           dataSourceFactory: async () =>
-            initializeTrackedDataSource(ds as any) as any,
+            initializeTrackedDataSource(createDataSource() as any) as any,
         }),
       ],
       providers: [
         {
           provide: 'FAILING_SIBLING',
           useFactory: async () => {
+            attempt += 1;
             await Promise.resolve();
-            throw new Error('Sibling provider failed while DB init in flight');
+            if (attempt === 1) {
+              throw new Error('Sibling provider failed while DB init in flight');
+            }
+            return { ready: true };
           },
         },
       ],
     })
     class RaceTestAppModule {}
 
+    const mockServer = jest.fn().mockResolvedValue({ statusCode: 200 });
     jest.doMock('./tracing', () => ({}));
     jest.doMock('./app.module.rest', () => ({ AppModule: RaceTestAppModule }));
     jest.doMock('@apso/logging', () => ({ useApsoLogging: jest.fn() }));
@@ -423,22 +447,39 @@ describe('lambda', () => {
       configureNestApp: jest.fn().mockResolvedValue(undefined),
     }));
     jest.doMock('@vendia/serverless-express', () => ({
-      configure: jest.fn(() => jest.fn()),
+      configure: jest.fn(() => mockServer),
     }));
 
     const { bootstrap } = (await import('./lambda')) as any;
 
-    const bootPromise = bootstrap();
-    // Allow sibling failure to trip Promise.all while DB init is still pending,
-    // then resolve DB init and verify the pool is destroyed exactly once.
-    setTimeout(() => initGate.resolve(), 15);
-
-    await expect(bootPromise).rejects.toThrow(
+    // stalledInitGate is NOT resolved: bootstrap() must reject promptly rather
+    // than hanging on the stalled DB connect.
+    await expect(bootstrap()).rejects.toThrow(
       'Sibling provider failed while DB init in flight',
     );
-    expect(ds.initialize).toHaveBeenCalledTimes(1);
-    expect(ds.destroy).toHaveBeenCalledTimes(1);
-    expect(ds.isInitialized).toBe(false);
+    expect(createdDataSources).toHaveLength(1);
+    expect(createdDataSources[0].initialize).toHaveBeenCalledTimes(1);
+    expect(createdDataSources[0].destroy).not.toHaveBeenCalled();
+
+    // bootstrapPromise was cleared immediately, so retry succeeds while attempt
+    // 1's stalled initialize() is still pending.
+    const recoveredServer = await bootstrap();
+    expect(recoveredServer).toBe(mockServer);
+    expect(createdDataSources).toHaveLength(2);
+    expect(createdDataSources[1].isInitialized).toBe(true);
+
+    // Once the stalled initialize() eventually settles, it is automatically
+    // destroyed exactly once without affecting the healthy retry DataSource.
+    stalledInitGate.resolve();
+    await stalledDestroyDone.promise;
+    await Promise.resolve();
+
+    expect(createdDataSources[0].destroy).toHaveBeenCalledTimes(1);
+    expect(createdDataSources[0].isInitialized).toBe(false);
+    expect(createdDataSources[1].isInitialized).toBe(true);
+    expect(createdDataSources[1].destroy).not.toHaveBeenCalled();
+
+    await createdDataSources[1].destroy();
   });
 
   it('disconnects a partially opened driver pool when dataSource.initialize fails before isInitialized is set', async () => {
