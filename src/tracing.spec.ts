@@ -2301,5 +2301,54 @@ describe('tracing SQL statement redaction', () => {
       expect(otlpJson).toContain('upstream timeout');
       await provider.shutdown();
     });
+
+    it('redacts rethrown PostgreSQL 22* data-exception messages echoing customer literals', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+
+      const pgMessages = [
+        'invalid input syntax for type integer: "alice@example.com"',
+        'invalid input syntax for type uuid: "bob@example.com"',
+        'invalid input value for enum user_role: "carol@example.com"',
+        'date/time field value out of range: "dave@example.com"',
+        'malformed array literal: "eve@example.com"',
+      ];
+
+      for (const msg of pgMessages) {
+        const err = new Error(msg);
+        const span = nestTracer.startSpan('UsersController.findOne', {
+          attributes: { component: '@nestjs/core' },
+        });
+        span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+        span.recordException(err);
+        span.end();
+      }
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(pgMessages.length);
+      for (const span of exported) {
+        expect(span.status.code).toBe(SpanStatusCode.ERROR);
+        expect(span.status.message).toBeUndefined();
+        expect(span.events[0].attributes?.['exception.type']).toBe('Error');
+        expect(span.events[0].attributes).not.toHaveProperty([
+          'exception.message',
+        ]);
+        expect(span.events[0].attributes).not.toHaveProperty([
+          'exception.stacktrace',
+        ]);
+      }
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).not.toContain('bob@example.com');
+      expect(otlpJson).not.toContain('carol@example.com');
+      expect(otlpJson).not.toContain('dave@example.com');
+      expect(otlpJson).not.toContain('eve@example.com');
+      await provider.shutdown();
+    });
   });
 });

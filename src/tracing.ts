@@ -159,6 +159,13 @@ const UNAMBIGUOUS_DB_ERROR_MESSAGE_PATTERNS = [
   /^column (?:"(?:[^"]|"")+"|[^\s".]+)(?:\.(?:"(?:[^"]|"")+"|[^\s".]+))*(?: of relation (?:"(?:[^"]|"")+"|[^\s".]+)(?:\.(?:"(?:[^"]|"")+"|[^\s".]+))*| named in key)? does not exist$/i,
   /^table "(?:[^"]|"")+" does not have a column named "(?:[^"]|"")+"$/i,
   /^record "(?:[^"]|"")+" has no field "(?:[^"]|"")+"$/i,
+  /\binvalid input syntax for type\b/i,
+  /\binvalid input value for enum\b/i,
+  /\bdate\/time field value out of range:/i,
+  /\bvalue too long for type\b/i,
+  /\bmalformed (?:array|record|range) literal:/i,
+  /\binvalid byte sequence for encoding\b/i,
+  /\bis out of range for type\b/i,
 ];
 
 // PostgreSQL constraint error phrases used only when no exception/error type
