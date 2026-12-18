@@ -52,6 +52,26 @@ interface BootstrapScope {
 
 const bootstrapScopeStorage = new AsyncLocalStorage<BootstrapScope>();
 const activeSharedSingletons = new Set<SharedSingletonOwner>();
+const inFlightSharedSingletonTeardowns = new Set<Promise<unknown>>();
+
+function trackSharedSingletonTeardown<T>(run: Promise<T>): Promise<T> {
+  inFlightSharedSingletonTeardowns.add(run);
+  void run.then(
+    () => {
+      inFlightSharedSingletonTeardowns.delete(run);
+    },
+    () => {
+      inFlightSharedSingletonTeardowns.delete(run);
+    },
+  );
+  return run;
+}
+
+async function waitForSharedSingletonTeardowns(): Promise<void> {
+  while (inFlightSharedSingletonTeardowns.size > 0) {
+    await Promise.allSettled([...inFlightSharedSingletonTeardowns]);
+  }
+}
 
 function isSharedPgliteDataSource(dataSource: DestroyableDataSource): boolean {
   const poolCtor =
@@ -91,6 +111,7 @@ function guardSharedSingletonTeardown(
   dataSource: DestroyableDataSource,
   sharedOwner?: SharedSingletonOwner,
 ): void {
+  let destroying = false;
   const originalDestroy = dataSource.destroy.bind(dataSource);
   dataSource.destroy = async () => {
     if (hasOtherActiveSharedSingleton(sharedOwner)) {
@@ -102,18 +123,23 @@ function guardSharedSingletonTeardown(
       return dataSource;
     }
     releaseSharedOwner(sharedOwner);
-    return originalDestroy();
+    destroying = true;
+    try {
+      return await trackSharedSingletonTeardown(originalDestroy());
+    } finally {
+      destroying = false;
+    }
   };
 
   if (typeof dataSource.driver?.disconnect === 'function') {
     const driver = dataSource.driver;
     const originalDisconnect = driver.disconnect.bind(driver);
     driver.disconnect = async () => {
-      if (hasOtherActiveSharedSingleton(sharedOwner)) {
+      if (!destroying && hasOtherActiveSharedSingleton(sharedOwner)) {
         return;
       }
       releaseSharedOwner(sharedOwner);
-      return originalDisconnect();
+      return trackSharedSingletonTeardown(originalDisconnect());
     };
   }
 }
@@ -243,6 +269,13 @@ export async function initializeTrackedDataSource<
 
   const isSharedSingleton =
     options?.sharedSingleton ?? isSharedPgliteDataSource(dataSource);
+  if (isSharedSingleton) {
+    await waitForSharedSingletonTeardowns();
+    if (scope?.aborted) {
+      throw new Error('Bootstrap aborted before DataSource initialization');
+    }
+  }
+
   const sharedOwner: SharedSingletonOwner | undefined =
     scope && isSharedSingleton
       ? { dataSource, pending: true, succeeded: false }

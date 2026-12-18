@@ -624,4 +624,156 @@ describe('lambda-entry ESM entrypoint', () => {
       });
     });
   });
+
+  it('waits for an in-flight PGlite close to finish before starting a retry initialization', () => {
+    execFileSync('npm', ['run', 'build'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+
+    const distAppModulePath = path.join(repoRoot, 'dist', 'app.module.rest.js');
+    const distLambdaPath = path.join(repoRoot, 'dist', 'lambda.js');
+
+    withTempDir('lambda-pglite-close-overlap-', (tmpDir) => {
+      const outPath = path.join(tmpDir, 'result.json');
+      const script = [
+        'import "reflect-metadata";',
+        'import fs from "node:fs";',
+        'import { createRequire } from "node:module";',
+        'const require = createRequire(import.meta.url);',
+        'const { DataSource } = require("typeorm");',
+        'const { PGlitePool } = require("typeorm-pglite/dist/pglite-pool");',
+        'const { PGliteInstance } = require("typeorm-pglite/dist/pglite-instance");',
+        'const events = [];',
+        'let releaseStalledVersion;',
+        'const stalledVersionGate = new Promise((resolve) => { releaseStalledVersion = resolve; });',
+        'let notifyVersionReached;',
+        'const versionReached = new Promise((resolve) => { notifyVersionReached = resolve; });',
+        'let releaseClose;',
+        'const closeGate = new Promise((resolve) => { releaseClose = resolve; });',
+        'let notifyCloseStarted;',
+        'const closeStarted = new Promise((resolve) => { notifyCloseStarted = resolve; });',
+        'let stallFirstVersion = true;',
+        'let stallFirstClose = true;',
+        'const origQuery = PGlitePool.prototype.query;',
+        'PGlitePool.prototype.query = function (sql, params, cb) {',
+        '  if (stallFirstVersion && typeof sql === "string" && /select\\s+version\\(\\)/i.test(sql)) {',
+        '    stallFirstVersion = false;',
+        '    notifyVersionReached();',
+        '    return stalledVersionGate.then(() => origQuery.call(this, sql, params, cb));',
+        '  }',
+        '  return origQuery.call(this, sql, params, cb);',
+        '};',
+        'const origClose = PGliteInstance.close.bind(PGliteInstance);',
+        'PGliteInstance.close = async () => {',
+        '  if (stallFirstClose) {',
+        '    stallFirstClose = false;',
+        '    events.push("close:start");',
+        '    notifyCloseStarted();',
+        '    await closeGate;',
+        '    const res = await origClose();',
+        '    events.push("close:end");',
+        '    return res;',
+        '  }',
+        '  return origClose();',
+        '};',
+        'const { AppModule } = require(process.env.APP_MODULE_PATH);',
+        'let siblingAttempts = 0;',
+        'let liveDataSource = null;',
+        'const existingProviders = Reflect.getMetadata("providers", AppModule) || [];',
+        'Reflect.defineMetadata("providers", [',
+        '  ...existingProviders,',
+        '  {',
+        '    provide: "OVERLAP_SIBLING_FAILURE",',
+        '    useFactory: async () => {',
+        '      siblingAttempts += 1;',
+        '      if (siblingAttempts === 1) {',
+        '        await versionReached;',
+        '        throw new Error("Sibling failed while attempt 1 stalled");',
+        '      }',
+        '      return { ok: true };',
+        '    },',
+        '  },',
+        '  {',
+        '    provide: "CAPTURE_OVERLAP_LIVE_DS",',
+        '    inject: [DataSource],',
+        '    useFactory: (ds) => {',
+        '      liveDataSource = ds;',
+        '      events.push("attempt2:live");',
+        '      return { captured: true };',
+        '    },',
+        '  },',
+        '], AppModule);',
+        'const { handler } = require(process.env.LAMBDA_PATH);',
+        'const event = { httpMethod: "GET", path: "/health", headers: {}, requestContext: { identity: {} } };',
+        'const context = { awsRequestId: "ctx-close-overlap" };',
+        'let firstError = null;',
+        'try {',
+        '  await handler(event, context);',
+        '} catch (err) {',
+        '  firstError = err?.message || String(err);',
+        '}',
+        '// Release attempt 1 before attempt 2 starts so detached cleanup begins PGliteInstance.close().',
+        'releaseStalledVersion();',
+        'await closeStarted;',
+        '// Start attempt 2 while attempt 1\'s close() is still in flight.',
+        'let retrySettledBeforeCloseReleased = false;',
+        'const retryPromise = handler(event, context).then((res) => {',
+        '  if (!events.includes("close:end")) {',
+        '    retrySettledBeforeCloseReleased = true;',
+        '  }',
+        '  return res;',
+        '});',
+        'await new Promise((r) => setTimeout(r, 30));',
+        '// Now let attempt 1\'s close() finish; attempt 2 should then open a fresh PGlite instance.',
+        'releaseClose();',
+        'const response = await retryPromise;',
+        'await liveDataSource.query("CREATE TABLE codex_close_overlap (id INT, label TEXT)");',
+        'await liveDataSource.query("INSERT INTO codex_close_overlap (id, label) VALUES (7, \'serialized\')");',
+        'const rows = await liveDataSource.query("SELECT id, label FROM codex_close_overlap");',
+        'const result = {',
+        '  firstError,',
+        '  events,',
+        '  retrySettledBeforeCloseReleased,',
+        '  responseStatusCode: response.statusCode,',
+        '  responseBody: response.body,',
+        '  pgliteStillOpen: Boolean(PGliteInstance.instance),',
+        '  liveDsStillInitialized: Boolean(liveDataSource?.isInitialized),',
+        '  rows,',
+        '};',
+        'if (liveDataSource?.isInitialized) {',
+        '  await liveDataSource.destroy();',
+        '}',
+        'fs.writeFileSync(process.env.OUT_PATH, JSON.stringify(result));',
+        'process.exit(0);',
+      ].join('\n');
+
+      const result = runNodeEsm(script, {
+        APP_MODULE_PATH: distAppModulePath,
+        LAMBDA_PATH: distLambdaPath,
+        OUT_PATH: outPath,
+        DATABASE_TYPE: 'pglite',
+        DATABASE_INSTALL_EXTENSIONS: 'false',
+        APSO_TELEMETRY: 'off',
+      });
+
+      if (result.status !== 0) {
+        throw new Error(
+          `PGlite close-overlap test failed (status=${result.status}): ${result.stderr || result.stdout}`,
+        );
+      }
+
+      const parsed = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+      expect(parsed).toEqual({
+        firstError: 'Sibling failed while attempt 1 stalled',
+        events: ['close:start', 'close:end', 'attempt2:live'],
+        retrySettledBeforeCloseReleased: false,
+        responseStatusCode: 200,
+        responseBody: 'I am up!',
+        pgliteStillOpen: true,
+        liveDsStillInitialized: true,
+        rows: [{ id: 7, label: 'serialized' }],
+      });
+    });
+  });
 });
