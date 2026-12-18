@@ -2238,5 +2238,68 @@ describe('tracing SQL statement redaction', () => {
       expect(otlpJson).toContain('upstream timeout');
       await provider.shutdown();
     });
+
+    it('redacts recordException(new Error(...)) carrying a Postgres constraint message while preserving non-DB recordException(new Error(...))', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const nestTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-nestjs-core',
+      );
+      const httpTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-http',
+      );
+
+      const dupErr = new Error(
+        'duplicate key value violates unique constraint "users_email_key": Key (email)=(alice@example.com) already exists.',
+      );
+      const dbErrSpan = nestTracer.startSpan('UsersController.create', {
+        attributes: { component: '@nestjs/core' },
+      });
+      dbErrSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: dupErr.message,
+      });
+      dbErrSpan.recordException(dupErr);
+      dbErrSpan.end();
+
+      const nonDbErr = new Error('upstream timeout');
+      const okSpan = httpTracer.startSpan('GET /api/orders', {
+        attributes: { 'http.route': '/api/orders' },
+      });
+      okSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: nonDbErr.message,
+      });
+      okSpan.recordException(nonDbErr);
+      okSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+
+      expect(exported[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes?.['exception.type']).toBe('Error');
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      expect(exported[1].status.message).toBe('upstream timeout');
+      expect(exported[1].events[0].attributes?.['exception.type']).toBe('Error');
+      expect(exported[1].events[0].attributes?.['exception.message']).toBe(
+        'upstream timeout',
+      );
+      expect(
+        exported[1].events[0].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).toContain('upstream timeout');
+      await provider.shutdown();
+    });
   });
 });
