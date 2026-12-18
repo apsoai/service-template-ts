@@ -13,6 +13,11 @@ import { getTypeOrmErrorCode } from './error.type';
 @Catch(TypeORMError)
 export class TypeORMErrorFilter implements ExceptionFilter {
   catch(exception: TypeORMError, host: ArgumentsHost) {
+    // A GraphQL resolver has no HTTP response to write. Return the error so
+    // Apollo puts it in the "errors" list.
+    if (host.getType() !== 'http') {
+      return exception;
+    }
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();

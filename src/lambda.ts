@@ -5,7 +5,7 @@ import type { INestApplication } from '@nestjs/common';
 import { configure as serverlessExpress } from '@vendia/serverless-express';
 import { NestFactory } from '@nestjs/core';
 import { useApsoLogging } from '@apso/logging';
-import { AppModule } from './app.module.rest';
+import { loadAppModule } from './app-module.loader';
 import { configureNestApp } from './config/nest-app.config';
 import { runWithDataSourceCleanup } from './config/datasource-lifecycle';
 
@@ -15,6 +15,9 @@ let cachedServer: LambdaHandler | undefined;
 let bootstrapPromise: Promise<LambdaHandler> | undefined;
 
 async function createServer(): Promise<LambdaHandler> {
+  // "apiType" in .apsorc picks the REST or the GraphQL app module. An error
+  // here rejects bootstrap(), and the next call tries again.
+  const AppModule = loadAppModule();
   return runWithDataSourceCleanup(async () => {
     let nestApp: INestApplication | undefined;
     try {
