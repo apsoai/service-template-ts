@@ -12,6 +12,7 @@ import {
 } from 'typeorm';
 import * as typeorm from 'typeorm';
 import { DatabaseError as PgDatabaseError } from 'pg';
+import { GraphQLError } from 'graphql';
 import { TypeOrmCrudService } from '@apso/crud-typeorm';
 import { isSqlCaptureEnabled, wrapTraceExporter } from './tracing';
 
@@ -2478,6 +2479,88 @@ describe('tracing SQL statement redaction', () => {
       expect(otlpJson).not.toContain('bob@example.com');
       expect(otlpJson).toContain('cleanup failed');
       expect(otlpJson).toContain('cyclic non-db failure');
+      await provider.shutdown();
+    });
+
+    it('redacts GraphQLError wrapping a DB error via originalError while preserving non-DB GraphQLError diagnostics', async () => {
+      const { mem, provider } = setupWrappedPipeline();
+      const gqlTracer = provider.getTracer(
+        '@opentelemetry/instrumentation-graphql',
+      );
+      const ErrorWithCause = Error as unknown as new (
+        message?: string,
+        options?: { cause?: unknown },
+      ) => Error;
+
+      const pgErr = new PgDatabaseError(
+        'custom failure for alice@example.com',
+        20,
+        'error',
+      );
+      pgErr.code = '22007';
+      const resolverErr = new ErrorWithCause(
+        'resolver failed for alice@example.com',
+        { cause: pgErr },
+      );
+      const gqlDbErr = new GraphQLError(resolverErr.message, {
+        originalError: resolverErr,
+      });
+
+      const dbGqlSpan = gqlTracer.startSpan('graphql.execute', {
+        attributes: { 'graphql.operation.type': 'query' },
+      });
+      dbGqlSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: gqlDbErr.message,
+      });
+      dbGqlSpan.recordException(gqlDbErr);
+      dbGqlSpan.end();
+
+      const authErr = new Error('forbidden');
+      const gqlAuthErr = new GraphQLError('forbidden', {
+        originalError: authErr,
+      });
+      const authGqlSpan = gqlTracer.startSpan('graphql.execute', {
+        attributes: { 'graphql.operation.type': 'query' },
+      });
+      authGqlSpan.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: gqlAuthErr.message,
+      });
+      authGqlSpan.recordException(gqlAuthErr);
+      authGqlSpan.end();
+
+      await provider.forceFlush();
+
+      const exported = mem.getFinishedSpans();
+      expect(exported).toHaveLength(2);
+
+      expect(exported[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(exported[0].status.message).toBeUndefined();
+      expect(exported[0].events[0].attributes?.['exception.type']).toBe(
+        'GraphQLError',
+      );
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.message',
+      ]);
+      expect(exported[0].events[0].attributes).not.toHaveProperty([
+        'exception.stacktrace',
+      ]);
+
+      expect(exported[1].status.message).toBe('forbidden');
+      expect(exported[1].events[0].attributes?.['exception.type']).toBe(
+        'GraphQLError',
+      );
+      expect(exported[1].events[0].attributes?.['exception.message']).toBe(
+        'forbidden',
+      );
+      expect(
+        exported[1].events[0].attributes?.['exception.stacktrace'],
+      ).toBeDefined();
+
+      const otlpJson = serializeToOtlpJson(exported);
+      expect(otlpJson).not.toContain('alice@example.com');
+      expect(otlpJson).toContain('forbidden');
       await provider.shutdown();
     });
   });

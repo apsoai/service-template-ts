@@ -542,6 +542,10 @@ function isDbExceptionObject(exception: unknown): boolean {
     let sql: unknown;
     let hasPgWireMeta = false;
     let cause: unknown;
+    let originalError: unknown;
+    let parent: unknown;
+    let original: unknown;
+    let innerError: unknown;
     let errors: unknown;
 
     try {
@@ -567,6 +571,10 @@ function isDbExceptionObject(exception: unknown): boolean {
           typeof err.constraint === 'string' ||
           typeof err.file === 'string');
       cause = err.cause;
+      originalError = err.originalError;
+      parent = err.parent;
+      original = err.original;
+      innerError = err.innerError;
       errors = err.errors;
     } catch {
       continue;
@@ -619,11 +627,17 @@ function isDbExceptionObject(exception: unknown): boolean {
     }
 
     if (depth < MAX_EXCEPTION_CAUSE_DEPTH) {
-      if (cause !== undefined && cause !== null) {
-        queue.push({ value: cause, depth: depth + 1 });
-      }
-      if (driverError !== undefined && driverError !== null) {
-        queue.push({ value: driverError, depth: depth + 1 });
+      for (const wrapped of [
+        cause,
+        driverError,
+        originalError,
+        parent,
+        original,
+        innerError,
+      ]) {
+        if (wrapped !== undefined && wrapped !== null) {
+          queue.push({ value: wrapped, depth: depth + 1 });
+        }
       }
       if (Array.isArray(errors)) {
         for (const inner of errors) {
