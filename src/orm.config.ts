@@ -111,7 +111,9 @@ export const typeOrmAsyncConfig: TypeOrmModuleAsyncOptions | null =
           if ((options as TypeOrmModuleOptions).manualInitialization) {
             return dataSource;
           }
-          return initializeTrackedDataSource(dataSource);
+          return initializeTrackedDataSource(dataSource, {
+            sharedSingleton: usePGlite,
+          });
         },
       };
 

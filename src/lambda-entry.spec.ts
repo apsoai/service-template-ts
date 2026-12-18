@@ -381,4 +381,123 @@ describe('lambda-entry ESM entrypoint', () => {
       });
     });
   });
+
+  it('does not tear down a live retried PGlite database when an earlier stalled boot settles later', () => {
+    execFileSync('npm', ['run', 'build'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+
+    const distAppModulePath = path.join(repoRoot, 'dist', 'app.module.rest.js');
+    const distLambdaPath = path.join(repoRoot, 'dist', 'lambda.js');
+
+    withTempDir('lambda-pglite-singleton-race-', (tmpDir) => {
+      const outPath = path.join(tmpDir, 'result.json');
+      const script = [
+        'import "reflect-metadata";',
+        'import fs from "node:fs";',
+        'import { createRequire } from "node:module";',
+        'const require = createRequire(import.meta.url);',
+        'const { DataSource } = require("typeorm");',
+        'const { PGlitePool } = require("typeorm-pglite/dist/pglite-pool");',
+        'const { PGliteInstance } = require("typeorm-pglite/dist/pglite-instance");',
+        'let releaseStalledInit;',
+        'const stalledInitGate = new Promise((resolve) => { releaseStalledInit = resolve; });',
+        'let notifyVersionQueryStarted;',
+        'const versionQueryStarted = new Promise((resolve) => { notifyVersionQueryStarted = resolve; });',
+        'let stallFirstVersionQuery = true;',
+        'const origQuery = PGlitePool.prototype.query;',
+        'PGlitePool.prototype.query = function (sql, params, cb) {',
+        '  if (stallFirstVersionQuery && typeof sql === "string" && /select\\s+version\\(\\)/i.test(sql)) {',
+        '    stallFirstVersionQuery = false;',
+        '    notifyVersionQueryStarted();',
+        '    return stalledInitGate.then(() => origQuery.call(this, sql, params, cb));',
+        '  }',
+        '  return origQuery.call(this, sql, params, cb);',
+        '};',
+        'const { AppModule } = require(process.env.APP_MODULE_PATH);',
+        'let siblingAttempts = 0;',
+        'let liveDataSource = null;',
+        'const existingProviders = Reflect.getMetadata("providers", AppModule) || [];',
+        'Reflect.defineMetadata("providers", [',
+        '  ...existingProviders,',
+        '  {',
+        '    provide: "STALLED_SIBLING_FAILURE",',
+        '    useFactory: async () => {',
+        '      siblingAttempts += 1;',
+        '      if (siblingAttempts === 1) {',
+        '        await versionQueryStarted;',
+        '        throw new Error("Sibling failed while attempt 1 PGlite init stalled");',
+        '      }',
+        '      return { ok: true };',
+        '    },',
+        '  },',
+        '  {',
+        '    provide: "CAPTURE_LIVE_DS",',
+        '    inject: [DataSource],',
+        '    useFactory: (ds) => {',
+        '      liveDataSource = ds;',
+        '      return { captured: true };',
+        '    },',
+        '  },',
+        '], AppModule);',
+        'const { handler } = require(process.env.LAMBDA_PATH);',
+        'const event = { httpMethod: "GET", path: "/health", headers: {}, requestContext: { identity: {} } };',
+        'const context = { awsRequestId: "ctx-singleton-race" };',
+        'let firstError = null;',
+        'try {',
+        '  await handler(event, context);',
+        '} catch (err) {',
+        '  firstError = err?.message || String(err);',
+        '}',
+        '// Attempt 2 retries while attempt 1 is still stalled and succeeds.',
+        'const response = await handler(event, context);',
+        'await liveDataSource.query("CREATE TABLE codex_pglite_race (id INT, label TEXT)");',
+        'await liveDataSource.query("INSERT INTO codex_pglite_race (id, label) VALUES (1, \'alive\')");',
+        '// Now let attempt 1\'s stalled initialize() finish and run detached cleanup.',
+        'releaseStalledInit();',
+        'await new Promise((r) => setTimeout(r, 60));',
+        '// Attempt 2\'s live PGlite database must still be open and queryable.',
+        'const rows = await liveDataSource.query("SELECT id, label FROM codex_pglite_race");',
+        'const result = {',
+        '  firstError,',
+        '  responseStatusCode: response.statusCode,',
+        '  responseBody: response.body,',
+        '  pgliteStillOpen: Boolean(PGliteInstance.instance),',
+        '  liveDsStillInitialized: Boolean(liveDataSource?.isInitialized),',
+        '  rows,',
+        '};',
+        'if (liveDataSource?.isInitialized) {',
+        '  await liveDataSource.destroy();',
+        '}',
+        'fs.writeFileSync(process.env.OUT_PATH, JSON.stringify(result));',
+        'process.exit(0);',
+      ].join('\n');
+
+      const result = runNodeEsm(script, {
+        APP_MODULE_PATH: distAppModulePath,
+        LAMBDA_PATH: distLambdaPath,
+        OUT_PATH: outPath,
+        DATABASE_TYPE: 'pglite',
+        DATABASE_INSTALL_EXTENSIONS: 'false',
+        APSO_TELEMETRY: 'off',
+      });
+
+      if (result.status !== 0) {
+        throw new Error(
+          `PGlite singleton race test failed (status=${result.status}): ${result.stderr || result.stdout}`,
+        );
+      }
+
+      const parsed = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+      expect(parsed).toEqual({
+        firstError: 'Sibling failed while attempt 1 PGlite init stalled',
+        responseStatusCode: 200,
+        responseBody: 'I am up!',
+        pgliteStillOpen: true,
+        liveDsStillInitialized: true,
+        rows: [{ id: 1, label: 'alive' }],
+      });
+    });
+  });
 });

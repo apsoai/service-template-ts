@@ -5,7 +5,36 @@ export interface DestroyableDataSource {
   destroy(): Promise<unknown>;
   driver?: {
     disconnect?: () => Promise<unknown>;
+    postgres?: {
+      Pool?: {
+        name?: string;
+      };
+    };
   };
+  options?: {
+    driver?: {
+      Pool?: {
+        name?: string;
+      };
+    };
+  };
+}
+
+export interface TrackedDataSourceOptions {
+  /**
+   * True when the underlying driver shares a single process-wide connection/DB
+   * instance across DataSource instances (e.g. `typeorm-pglite`'s
+   * `PGliteInstance` singleton). Detached cleanup of an aborted attempt will
+   * not tear down the shared singleton if a newer attempt has already taken
+   * ownership of it.
+   */
+  sharedSingleton?: boolean;
+}
+
+interface SharedSingletonOwner {
+  dataSource: DestroyableDataSource;
+  pending: boolean;
+  succeeded: boolean;
 }
 
 interface TrackedDataSourceEntry {
@@ -13,6 +42,7 @@ interface TrackedDataSourceEntry {
   initPromise: Promise<unknown>;
   initSettled: boolean;
   destroyPromise?: Promise<void>;
+  sharedOwner?: SharedSingletonOwner;
 }
 
 interface BootstrapScope {
@@ -21,6 +51,41 @@ interface BootstrapScope {
 }
 
 const bootstrapScopeStorage = new AsyncLocalStorage<BootstrapScope>();
+const activeSharedSingletons = new Set<SharedSingletonOwner>();
+
+function isSharedPgliteDataSource(dataSource: DestroyableDataSource): boolean {
+  const poolCtor =
+    dataSource.options?.driver?.Pool ?? dataSource.driver?.postgres?.Pool;
+  return poolCtor?.name === 'PGlitePool';
+}
+
+function hasOtherActiveSharedSingleton(
+  exclude?: SharedSingletonOwner,
+): boolean {
+  let hasActive = false;
+  for (const owner of activeSharedSingletons) {
+    if (owner === exclude) {
+      continue;
+    }
+    const stillActive =
+      owner.pending || (owner.succeeded && owner.dataSource.isInitialized);
+    if (stillActive) {
+      hasActive = true;
+    } else {
+      activeSharedSingletons.delete(owner);
+    }
+  }
+  return hasActive;
+}
+
+function releaseSharedOwner(owner?: SharedSingletonOwner): void {
+  if (!owner) {
+    return;
+  }
+  owner.pending = false;
+  owner.succeeded = false;
+  activeSharedSingletons.delete(owner);
+}
 
 async function cleanupFailedDataSource(
   dataSource: DestroyableDataSource,
@@ -48,6 +113,14 @@ async function destroyEntryOnce(entry: TrackedDataSourceEntry): Promise<void> {
         await entry.initPromise;
       } catch {
         initFailed = true;
+      }
+      if (
+        entry.sharedOwner &&
+        hasOtherActiveSharedSingleton(entry.sharedOwner)
+      ) {
+        // Another active/live attempt owns the shared singleton (e.g. PGlite);
+        // do not tear down its database when this stale attempt settles.
+        return;
       }
       if (initFailed) {
         await cleanupFailedDataSource(entry.dataSource);
@@ -86,13 +159,22 @@ export async function runWithDataSourceCleanup<T>(
   return bootstrapScopeStorage.run(scope, async () => {
     try {
       const result = await fn();
-      // Boot succeeded: release references to tracked DataSources; the live
-      // NestApplication owns their lifecycle from here on.
+      // Boot succeeded: transfer any shared-singleton entries to live state
+      // and release scope references so NestApplication owns their lifecycle.
+      for (const entry of scope.entries) {
+        if (entry.sharedOwner) {
+          entry.sharedOwner.pending = false;
+          entry.sharedOwner.succeeded = true;
+        }
+      }
       scope.entries.length = 0;
       return result;
     } catch (error) {
       scope.aborted = true;
       const tracked = scope.entries.splice(0, scope.entries.length);
+      for (const entry of tracked) {
+        releaseSharedOwner(entry.sharedOwner);
+      }
       for (const entry of tracked) {
         if (entry.initSettled) {
           await destroyEntryOnce(entry);
@@ -122,15 +204,25 @@ export function isBootstrapAborted(): boolean {
  */
 export async function initializeTrackedDataSource<
   T extends DestroyableDataSource & { initialize(): Promise<T> },
->(dataSource: T): Promise<T> {
+>(dataSource: T, options?: TrackedDataSourceOptions): Promise<T> {
   const scope = bootstrapScopeStorage.getStore();
   if (scope?.aborted) {
     throw new Error('Bootstrap aborted before DataSource initialization');
   }
 
+  const isSharedSingleton =
+    options?.sharedSingleton ?? isSharedPgliteDataSource(dataSource);
+  const sharedOwner: SharedSingletonOwner | undefined =
+    scope && isSharedSingleton
+      ? { dataSource, pending: true, succeeded: false }
+      : undefined;
+  if (sharedOwner) {
+    activeSharedSingletons.add(sharedOwner);
+  }
+
   const initPromise = dataSource.initialize();
   const entry: TrackedDataSourceEntry | undefined = scope
-    ? { dataSource, initPromise, initSettled: false }
+    ? { dataSource, initPromise, initSettled: false, sharedOwner }
     : undefined;
   if (scope && entry) {
     scope.entries.push(entry);
@@ -142,6 +234,7 @@ export async function initializeTrackedDataSource<
   } catch (error) {
     if (entry) {
       entry.initSettled = true;
+      releaseSharedOwner(entry.sharedOwner);
       await destroyEntryOnce(entry);
       if (scope) {
         const idx = scope.entries.indexOf(entry);
@@ -149,7 +242,7 @@ export async function initializeTrackedDataSource<
           scope.entries.splice(idx, 1);
         }
       }
-    } else {
+    } else if (!isSharedSingleton || !hasOtherActiveSharedSingleton()) {
       await cleanupFailedDataSource(dataSource);
     }
     throw error;
@@ -160,6 +253,7 @@ export async function initializeTrackedDataSource<
   }
 
   if (scope?.aborted && entry) {
+    releaseSharedOwner(entry.sharedOwner);
     await destroyEntryOnce(entry);
     throw new Error('Bootstrap aborted during DataSource initialization');
   }
