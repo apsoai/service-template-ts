@@ -24,9 +24,9 @@ export interface TrackedDataSourceOptions {
   /**
    * True when the underlying driver shares a single process-wide connection/DB
    * instance across DataSource instances (e.g. `typeorm-pglite`'s
-   * `PGliteInstance` singleton). Detached cleanup of an aborted attempt will
-   * not tear down the shared singleton if a newer attempt has already taken
-   * ownership of it.
+   * `PGliteInstance` singleton). Operations on a shared singleton are
+   * serialized so an aborted attempt's in-flight `initialize()` or teardown
+   * cannot overwrite or close a retry's live singleton instance.
    */
   sharedSingleton?: boolean;
 }
@@ -52,16 +52,16 @@ interface BootstrapScope {
 
 const bootstrapScopeStorage = new AsyncLocalStorage<BootstrapScope>();
 const activeSharedSingletons = new Set<SharedSingletonOwner>();
-const inFlightSharedSingletonTeardowns = new Set<Promise<unknown>>();
+const inFlightSharedSingletonOps = new Set<Promise<unknown>>();
 
-function trackSharedSingletonTeardown<T>(run: Promise<T>): Promise<T> {
-  inFlightSharedSingletonTeardowns.add(run);
+function trackSharedSingletonOp<T>(run: Promise<T>): Promise<T> {
+  inFlightSharedSingletonOps.add(run);
   void run.then(
     () => {
-      inFlightSharedSingletonTeardowns.delete(run);
+      inFlightSharedSingletonOps.delete(run);
     },
     () => {
-      inFlightSharedSingletonTeardowns.delete(run);
+      inFlightSharedSingletonOps.delete(run);
     },
   );
   return run;
@@ -119,7 +119,7 @@ function guardSharedSingletonTeardown(
     releaseSharedOwner(sharedOwner);
     destroying = true;
     try {
-      return await trackSharedSingletonTeardown(originalDestroy());
+      return await trackSharedSingletonOp(originalDestroy());
     } finally {
       destroying = false;
     }
@@ -133,7 +133,7 @@ function guardSharedSingletonTeardown(
         return;
       }
       releaseSharedOwner(sharedOwner);
-      return trackSharedSingletonTeardown(originalDisconnect());
+      return trackSharedSingletonOp(originalDisconnect());
     };
   }
 }
@@ -264,14 +264,16 @@ export async function initializeTrackedDataSource<
   const isSharedSingleton =
     options?.sharedSingleton ?? isSharedPgliteDataSource(dataSource);
   if (isSharedSingleton) {
-    while (inFlightSharedSingletonTeardowns.size > 0) {
-      await Promise.allSettled(Array.from(inFlightSharedSingletonTeardowns));
+    while (inFlightSharedSingletonOps.size > 0) {
+      await Promise.allSettled(Array.from(inFlightSharedSingletonOps));
       if (scope?.aborted) {
         throw new Error('Bootstrap aborted before DataSource initialization');
       }
     }
   }
 
+  // Zero awaits between observing inFlightSharedSingletonOps.size === 0 and
+  // registering both sharedOwner and this attempt's in-flight op.
   const sharedOwner: SharedSingletonOwner | undefined =
     scope && isSharedSingleton
       ? { dataSource, pending: true, succeeded: false }
@@ -283,43 +285,55 @@ export async function initializeTrackedDataSource<
     guardSharedSingletonTeardown(dataSource, sharedOwner);
   }
 
-  const initPromise = dataSource.initialize();
-  const entry: TrackedDataSourceEntry | undefined = scope
-    ? { dataSource, initPromise, initSettled: false, sharedOwner }
-    : undefined;
-  if (scope && entry) {
-    scope.entries.push(entry);
+  let finishSharedOp: (() => void) | undefined;
+  if (isSharedSingleton) {
+    const sharedOpPromise = new Promise<void>((resolve) => {
+      finishSharedOp = resolve;
+    });
+    trackSharedSingletonOp(sharedOpPromise);
   }
 
-  let initialized: T;
   try {
-    initialized = await initPromise;
-  } catch (error) {
+    const initPromise = dataSource.initialize();
+    const entry: TrackedDataSourceEntry | undefined = scope
+      ? { dataSource, initPromise, initSettled: false, sharedOwner }
+      : undefined;
+    if (scope && entry) {
+      scope.entries.push(entry);
+    }
+
+    let initialized: T;
+    try {
+      initialized = await initPromise;
+    } catch (error) {
+      if (entry) {
+        entry.initSettled = true;
+        releaseSharedOwner(entry.sharedOwner);
+        await destroyEntryOnce(entry);
+        if (scope) {
+          const idx = scope.entries.indexOf(entry);
+          if (idx !== -1) {
+            scope.entries.splice(idx, 1);
+          }
+        }
+      } else if (!isSharedSingleton || !hasOtherActiveSharedSingleton()) {
+        await cleanupFailedDataSource(dataSource);
+      }
+      throw error;
+    }
+
     if (entry) {
       entry.initSettled = true;
+    }
+
+    if (scope?.aborted && entry) {
       releaseSharedOwner(entry.sharedOwner);
       await destroyEntryOnce(entry);
-      if (scope) {
-        const idx = scope.entries.indexOf(entry);
-        if (idx !== -1) {
-          scope.entries.splice(idx, 1);
-        }
-      }
-    } else if (!isSharedSingleton || !hasOtherActiveSharedSingleton()) {
-      await cleanupFailedDataSource(dataSource);
+      throw new Error('Bootstrap aborted during DataSource initialization');
     }
-    throw error;
-  }
 
-  if (entry) {
-    entry.initSettled = true;
+    return initialized;
+  } finally {
+    finishSharedOp?.();
   }
-
-  if (scope?.aborted && entry) {
-    releaseSharedOwner(entry.sharedOwner);
-    await destroyEntryOnce(entry);
-    throw new Error('Bootstrap aborted during DataSource initialization');
-  }
-
-  return initialized;
 }
