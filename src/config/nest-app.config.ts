@@ -5,7 +5,28 @@ import { TypeORMErrorFilter } from '../utils/errors/db-exception.filter';
 import { getApsorc, getServiceName } from '../utils/service-metadata';
 import * as autogen from '../autogen';
 
+/**
+ * The origins in an ALLOWED_ORIGINS value: comma-separated, trimmed, with
+ * empty entries and "*" removed. A wildcard is never allowed, because the
+ * CORS config sends credentials.
+ */
+export function parseAllowedOrigins(raw: string | undefined): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter((origin) => origin !== '' && origin !== '*');
+}
+
 export async function configureNestApp(app: INestApplication): Promise<void> {
+  // CORS from ALLOWED_ORIGINS: comma-separated origins with a scheme, such as
+  // https://app.example.com. Read process.env directly: config.ALLOWED_ORIGINS
+  // falls back to the default in env.config.ts, and that default must not turn
+  // CORS on. When the list is empty, CORS stays off.
+  const allowedOrigins = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+  if (allowedOrigins.length > 0) {
+    app.enableCors({ origin: allowedOrigins, credentials: true });
+  }
+
   // Configure global filters
   app.useGlobalFilters(new TypeORMErrorFilter());
 

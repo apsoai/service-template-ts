@@ -32,11 +32,13 @@ export interface EnvConfigOptions {
   STRIPE_CHECKOUT_SUCCESS_URL: string;
 }
 
-const defaultConfig: EnvConfigOptions = {
+export const defaultConfig: EnvConfigOptions = {
   APP_PORT: 3200,
   APP_SITE: 'http://localhost',
   APP_NAME: 'Apso Template',
-  ALLOWED_ORIGINS: 'localhost',
+  // configureNestApp reads only process.env.ALLOWED_ORIGINS, so this default
+  // does not turn CORS on.
+  ALLOWED_ORIGINS: 'http://localhost:3000',
   COOKIE_HTTP_ONLY: true,
   COOKIE_PATH: '/auth/refresh_token',
   COOKIE_DOMAIN: 'localhost',
