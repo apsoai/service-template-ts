@@ -138,6 +138,21 @@ curl -i -H "x-api-key: $APSO_API_KEY" -H "Prefer: count=exact" "http://localhost
 
 The `/_docs` page lists the parameters of every route. What is supported and what is refused is listed in `docs/DIALECTS.md` of the `@apso/crud` package.
 
+## REST or GraphQL
+
+The `apiType` key in `.apsorc` sets the API that the service serves. `src/main.ts` and `src/lambda.ts` call `loadAppModule()` from `src/app-module.loader.ts`, which reads `.apsorc` at startup.
+
+| `apiType` | App module | Endpoint |
+| --- | --- | --- |
+| absent or `"rest"` (default) | `src/app.module.rest.ts` | REST routes |
+| `"graphql"` | `src/app.module.graphql.ts` | `POST /graphql` |
+
+- The value is not case sensitive. Any other value, or a `.apsorc` that is not valid JSON, stops startup with an error that names the problem.
+- Both modules serve `GET /health`. A GraphQL service also answers the query `{ health }` with `"ok"`.
+- The GraphQL context is `{ req }`, so a guard reads the request with `GqlExecutionContext.create(context).getContext().req`.
+- Apollo writes `src/schema.gql` only in local development. On Lambda, and when `NODE_ENV` is `production` or `test`, the schema stays in memory. The file is in `.gitignore`.
+- Generated GraphQL modules use `@ptc-org/nestjs-query-graphql`, `@ptc-org/nestjs-query-typeorm` and `@ptc-org/nestjs-query-core` (major 7). The older `@nestjs-query/*` packages support only NestJS 8, and this template uses NestJS 10.
+
 ## Project Structure
 
 ```
@@ -151,6 +166,7 @@ src/
 ├── autogen/         # Auto-generated code (if any)
 ├── app.module.rest.ts    # REST API module configuration
 ├── app.module.graphql.ts # GraphQL API module configuration
+├── app-module.loader.ts  # Picks the app module from apiType in .apsorc
 ├── tracing.ts       # OpenTelemetry bootstrap (imported first in main.ts / lambda.ts)
 ├── main.ts          # Application entry point
 └── lambda.ts        # AWS Lambda handler

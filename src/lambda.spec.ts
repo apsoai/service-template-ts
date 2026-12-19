@@ -592,3 +592,110 @@ describe('lambda', () => {
     await createdDataSources[1].destroy();
   });
 });
+
+describe('lambda app module selection', () => {
+  const fs = jest.requireActual('fs') as typeof import('fs');
+  const os = jest.requireActual('os') as typeof import('os');
+  const path = jest.requireActual('path') as typeof import('path');
+
+  let tmpDir: string;
+  let loaded: string[];
+  let RestAppModule: unknown;
+  let GraphQLAppModule: unknown;
+  let mockNestFactoryCreate: jest.Mock;
+
+  function writeApsorc(content: Record<string, unknown>) {
+    fs.writeFileSync(path.join(tmpDir, '.apsorc'), JSON.stringify(content));
+  }
+
+  beforeEach(() => {
+    jest.resetModules();
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apsorc-lambda-'));
+    jest.spyOn(process, 'cwd').mockReturnValue(tmpDir);
+    loaded = [];
+    RestAppModule = class RestAppModule {};
+    GraphQLAppModule = class GraphQLAppModule {};
+    const mockNestApp = {
+      init: jest.fn(async () => undefined),
+      close: jest.fn(async () => undefined),
+      getHttpAdapter: jest.fn(() => ({ getInstance: jest.fn(() => ({})) })),
+    };
+    mockNestFactoryCreate = jest.fn(async () => mockNestApp);
+
+    jest.doMock('./tracing', () => ({}));
+    jest.doMock('./app.module.rest', () => {
+      loaded.push('./app.module.rest');
+      return { AppModule: RestAppModule };
+    });
+    jest.doMock('./app.module.graphql', () => {
+      loaded.push('./app.module.graphql');
+      return { AppModule: GraphQLAppModule };
+    });
+    jest.doMock('@nestjs/core', () => ({
+      NestFactory: { create: mockNestFactoryCreate },
+    }));
+    jest.doMock('@apso/logging', () => ({ useApsoLogging: jest.fn() }));
+    jest.doMock('./config/nest-app.config', () => ({
+      configureNestApp: jest.fn(async () => undefined),
+    }));
+    jest.doMock('@vendia/serverless-express', () => ({
+      configure: jest.fn(() => jest.fn()),
+    }));
+  });
+
+  afterEach(() => {
+    for (const name of [
+      './tracing',
+      './app.module.rest',
+      './app.module.graphql',
+      '@nestjs/core',
+      '@apso/logging',
+      './config/nest-app.config',
+      '@vendia/serverless-express',
+    ]) {
+      jest.dontMock(name);
+    }
+    jest.restoreAllMocks();
+    jest.resetModules();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['GraphQL', './app.module.graphql', './app.module.rest'],
+    ['  graphql  ', './app.module.graphql', './app.module.rest'],
+    ['Rest', './app.module.rest', './app.module.graphql'],
+  ])(
+    '[63.3] apiType %p makes bootstrap create the AppModule from %s',
+    async (apiType, moduleFile, other) => {
+      writeApsorc({ apiType });
+      const { bootstrap } = (await import('./lambda')) as any;
+
+      await bootstrap();
+
+      const expected =
+        moduleFile === './app.module.graphql' ? GraphQLAppModule : RestAppModule;
+      expect(mockNestFactoryCreate).toHaveBeenCalledTimes(1);
+      expect(mockNestFactoryCreate.mock.calls[0][0]).toBe(expected);
+      expect(loaded).toContain(moduleFile);
+      expect(loaded).not.toContain(other);
+    },
+  );
+
+  it('[63.11] rejects on an unsupported apiType and retries after .apsorc is fixed', async () => {
+    writeApsorc({ apiType: 'soap' });
+    const { bootstrap } = (await import('./lambda')) as any;
+
+    await expect(bootstrap()).rejects.toThrow(
+      'Unsupported apiType "soap" in .apsorc. Use "rest" or "graphql".',
+    );
+    expect(mockNestFactoryCreate).not.toHaveBeenCalled();
+    expect(loaded).toEqual([]);
+
+    writeApsorc({ apiType: 'rest' });
+    await bootstrap();
+
+    expect(mockNestFactoryCreate).toHaveBeenCalledTimes(1);
+    expect(mockNestFactoryCreate.mock.calls[0][0]).toBe(RestAppModule);
+    expect(loaded).toEqual(['./app.module.rest']);
+  });
+});

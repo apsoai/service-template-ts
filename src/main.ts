@@ -3,10 +3,12 @@
 import './tracing';
 import { NestFactory } from '@nestjs/core';
 import { useApsoLogging } from '@apso/logging';
-import { AppModule } from './app.module.rest';
+import { loadAppModule } from './app-module.loader';
 import { configureNestApp } from './config/nest-app.config';
 
 async function bootstrap() {
+  // "apiType" in .apsorc picks the REST or the GraphQL app module.
+  const AppModule = loadAppModule();
   const app = await NestFactory.create(AppModule, { bufferLogs: true });
   // One JSON line per request with who called, and a request id on every line.
   useApsoLogging(app);

@@ -398,3 +398,6 @@ Temporary Items
 dist
 cdk.out
 tsconfig.tsbuildinfovendor-apso/
+
+# GraphQL schema that Apollo writes in local development
+src/schema.gql
