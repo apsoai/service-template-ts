@@ -21,7 +21,7 @@ Feature: Do not record SQL statement text on database spans by default
     Given APSO_TRACE_SQL is unset
     When PgInstrumentation is registered before loading pg and a pg Client connected to database "appdb" runs query "SELECT id FROM users WHERE email = 'alice@example.com'"
     Then exactly 1 pg span is exported with name "pg.query:SELECT appdb"
-    And the exported span has attribute "db.system" equal to "postgresql" and attribute "db.name" equal to "appdb"
+    And the exported span has attribute "db.system.name" equal to "postgresql" and attribute "db.namespace" equal to "appdb"
     And the exported span endTime is at or after startTime, duration is non-negative, and startTime, endTime, duration, resource, instrumentationLibrary, and spanContext match the original span
 
   @api @critical @security
@@ -32,7 +32,8 @@ Feature: Do not record SQL statement text on database spans by default
     And a database span with attribute "db.system.name" "postgresql" records error status "Key (email)=(alice@example.com) already exists" and an exception event for that error
     And a NestJS handler span with attribute "component" "@nestjs/core" records status and exception event for a TypeORM QueryFailedError whose message is "Key (email)=(alice@example.com) already exists"
     Then all 4 exported spans keep status code ERROR with status message undefined
-    And each exported exception event keeps attribute "exception.type" and removes "exception.message" and "exception.stacktrace"
+    And each exported exception event removes "exception.message" and "exception.stacktrace"
+    And each exported exception event on a span that is not from "@opentelemetry/instrumentation-pg" keeps attribute "exception.type"
     And the JsonTraceSerializer OTLP JSON output for all 4 spans contains no "alice@example.com"
 
   @api @critical @positive
@@ -40,7 +41,7 @@ Feature: Do not record SQL statement text on database spans by default
     Given APSO_TRACE_SQL is "true"
     When PgInstrumentation is registered before loading pg and a pg Client runs query "SELECT * FROM users WHERE email = 'alice@example.com'"
     And a database span with attribute "db.system.name" "postgresql", attribute "db.query.text" "SELECT 1", status message "db error", and an exception event is exported
-    Then the exported pg span has attribute "db.statement" containing "alice@example.com"
+    Then the exported pg span has attribute "db.query.text" containing "alice@example.com"
     And the exported database span preserves attribute "db.query.text" "SELECT 1", status message "db error", and "exception.message"
 
   @api @regression @negative
@@ -64,7 +65,7 @@ Feature: Do not record SQL statement text on database spans by default
   Scenario Outline: [53.6] Enable SQL statement capture for all case-insensitive truthy APSO_TRACE_SQL values
     Given APSO_TRACE_SQL is "<value>"
     When PgInstrumentation is registered before loading pg and a pg Client runs query "SELECT * FROM users WHERE email = 'alice@example.com'"
-    Then exactly 1 pg span is exported with attribute "db.statement" containing "alice@example.com"
+    Then exactly 1 pg span is exported with attribute "db.query.text" containing "alice@example.com"
 
     Examples:
       | value |

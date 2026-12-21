@@ -47,6 +47,9 @@ jobs:
     - name: Install dependencies
       run: npm ci
 
+    - name: '[56.9] Audit production dependencies'
+      run: npm audit --omit=dev --audit-level=high
+
     - name: Run linting
       run: npm run lint
 

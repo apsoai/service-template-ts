@@ -1,0 +1,9 @@
+{
+  "name": "audit-fixture-dev-only",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Test fixture for [56.8]: a dev dependency with a high advisory and no production dependency.",
+  "devDependencies": {
+    "lodash": "4.17.20"
+  }
+}
