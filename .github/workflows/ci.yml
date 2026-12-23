@@ -47,6 +47,9 @@ jobs:
     - name: Install dependencies
       run: npm ci
 
+    - name: Check for drift in generated code
+      run: npx --no-install apso generate --verify
+
     - name: Run linting
       run: npm run lint
 

@@ -1,0 +1,11 @@
+{
+  "cliVersion": "1.7.0",
+  "files": {
+    "src/autogen/guards/guards.module.ts": "6317e9abef808e1062ed40dbcbde3950b566e296a6e6335460ca2d4e87efcced",
+    "src/autogen/guards/index.ts": "472948c3a6d9fa93a53169eec16335f04af6169feaebeeff1d76ecf1f363ad7f",
+    "src/autogen/guards/key.guard.ts": "b79228aad906bc3cc5332f0a423766f54fdbc80526f0c5368bf92f7a12aa69b9",
+    "src/autogen/guards/request.ts": "3c22b93b1176c5019fa912bbde08439293b1925a5528c924adb66c0a58b2885f",
+    "src/autogen/index.ts": "c07d23980efbdf2342fda929d298fe56976905631f776ac92920d963b5ee1fe8"
+  },
+  "seeds": []
+}
