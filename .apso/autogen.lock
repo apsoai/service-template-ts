@@ -1,5 +1,5 @@
 {
-  "cliVersion": "1.7.0",
+  "cliVersion": "2.0.0",
   "files": {
     "src/autogen/guards/guards.module.ts": "6317e9abef808e1062ed40dbcbde3950b566e296a6e6335460ca2d4e87efcced",
     "src/autogen/guards/index.ts": "472948c3a6d9fa93a53169eec16335f04af6169feaebeeff1d76ecf1f363ad7f",
