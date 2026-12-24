@@ -52,3 +52,28 @@ describe('buildGraphQLModuleOptions', () => {
     },
   );
 });
+
+describe('GraphQL module imports', () => {
+  beforeEach(() => {
+    jest.resetModules();
+    jest.doMock('./orm.config', () => ({ typeOrmAsyncConfig: null, useNoDatabase: false }));
+  });
+
+  afterEach(() => {
+    jest.dontMock('./autogen');
+    jest.dontMock('./orm.config');
+  });
+
+  it.each([false, true])('imports compatible generated modules when GraphQL output exists: %s', async (graphql) => {
+    class GeneratedModule {}
+    jest.doMock('./autogen', () => ({
+      __esModule: true,
+      default: [GeneratedModule],
+      ...(graphql ? { extendedScalarResolvers: {} } : {}),
+    }));
+
+    const { AppModule } = await import('./app.module.graphql');
+    const imports = Reflect.getMetadata('imports', AppModule);
+    expect(imports.includes(GeneratedModule)).toBe(graphql);
+  });
+});

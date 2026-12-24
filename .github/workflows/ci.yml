@@ -50,6 +50,14 @@ jobs:
     - name: '[56.9] Audit production dependencies'
       run: npm audit --omit=dev --audit-level=high
 
+    - name: Check for drift in generated code
+      env:
+        APSO_CLI_PACKAGE: '@apso/cli@2.0.0'
+      run: |
+        cli_dir="$(mktemp -d "$RUNNER_TEMP/apso-cli.XXXXXX")"
+        npm install --prefix "$cli_dir" --no-save --no-package-lock --no-audit --no-fund "$APSO_CLI_PACKAGE"
+        "$cli_dir/node_modules/.bin/apso" generate --verify
+
     - name: Run linting
       run: npm run lint
 
