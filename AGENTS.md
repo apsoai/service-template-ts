@@ -23,10 +23,43 @@ hand-write what the generator produces.
    Use `"bi_directional": true` if you need the inverse property.
 4. **Never invent `.apsorc` syntax.** Every valid key is documented at the link above. If a key
    is not documented, it does not exist, so say so instead of guessing.
-5. **Scope tenant-owned entities with `scopeBy`.** It is enforced by the generated scope guard on generated routes. Custom routes and queries you write in extensions are not covered yet (apsoai/cli#156), so check tenant access there yourself and say so in the pull request. Say out loud which entities are
-   intentionally global.
+5. **Scope tenant-owned entities with `scopeBy`.** Add `@Scoped('<Entity>')` to each custom
+   route for a tenant-owned entity. Use its generated `ScopedRepository` for extension queries.
+   List all intentionally global entities in the pull request.
 6. **State destructive migration and deployment risk before acting.** `apso deploy` pushes code
    and runs migrations against a real database.
+
+## Tenant scope in extensions
+
+`@Scoped` selects the tenant rule for the entity. Pass the filter from `@ScopeWhere()` in the
+`where` option of every custom TypeORM query, including lookups by ID. Never take the tenant ID
+from the request body or query parameters.
+
+```ts
+// In a reports controller with an injected TypeORM DataSource named db
+@Get('invoices')
+@Scoped('Invoice')
+list(@ScopeWhere() where: FindOptionsWhere<Invoice>) {
+  return this.db.getRepository(Invoice).find({ where });
+}
+```
+
+Import `Scoped`, `ScopeWhere`, and `InvoiceScopedRepository` from `../autogen/guards`.
+Register your service as a NestJS provider. Inject the generated repository into your service.
+It adds the caller's tenant filter to `find`, `findOne`, and `count`.
+Check access to related rows separately.
+
+```ts
+constructor(private readonly invoices: InvoiceScopedRepository) {}
+
+countInvoices() {
+  return this.invoices.count();
+}
+```
+
+Use `.unscoped()` only in trusted service code after you verify the caller's permission for
+the operation across all tenants. For a global audit, verify that permission before you call
+`this.invoices.unscoped().count()`. List each `.unscoped()` call and its reason in the pull request.
 
 ## The loop
 

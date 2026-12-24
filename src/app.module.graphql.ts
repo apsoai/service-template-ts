@@ -4,8 +4,7 @@ import { ConfigModule } from '@nestjs/config';
 import { typeOrmAsyncConfig, useNoDatabase } from './orm.config';
 import { HealthCheckController } from './healthCheck/HealthCheckController';
 import { HealthResolver } from './healthCheck/HealthResolver';
-import moduleImports from './autogen';
-// import { extendedScalarResolvers } from './autogen';
+import * as autogen from './autogen';
 import { GraphQLModule } from '@nestjs/graphql';
 import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
 import { join } from 'path';
@@ -36,8 +35,8 @@ const imports = [
   // Only include TypeOrmModule if we have a database configured
   ...(useNoDatabase || !typeOrmAsyncConfig ? [] : [TypeOrmModule.forRootAsync(typeOrmAsyncConfig)]),
   GraphQLModule.forRoot<ApolloDriverConfig>(buildGraphQLModuleOptions()),
-  // Only include entity modules if we have a database
-  ...(useNoDatabase ? [] : moduleImports),
+  // Load entity modules only after GraphQL generation and when a database exists.
+  ...(useNoDatabase || !('extendedScalarResolvers' in autogen) ? [] : autogen.default),
 ];
 
 @Module({
