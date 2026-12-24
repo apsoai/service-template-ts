@@ -203,10 +203,10 @@ describe('tracing SQL statement redaction', () => {
     expect(exported).toHaveLength(3);
     const pgSpans = exported.filter(
       (s) =>
-        s.instrumentationLibrary.name === '@opentelemetry/instrumentation-pg',
+        s.instrumentationScope.name === '@opentelemetry/instrumentation-pg',
     );
     const synthSpans = exported.filter(
-      (s) => s.instrumentationLibrary.name === 'synthetic-db',
+      (s) => s.instrumentationScope.name === 'synthetic-db',
     );
     expect(pgSpans).toHaveLength(2);
     expect(synthSpans).toHaveLength(1);
@@ -244,15 +244,16 @@ describe('tracing SQL statement redaction', () => {
     const span = exported[0];
     const orig = rawSpans[0];
     expect(span.name).toBe('pg.query:SELECT appdb');
-    expect(span.attributes['db.system']).toBe('postgresql');
-    expect(span.attributes['db.name']).toBe('appdb');
+    // instrumentation-pg 0.76 emits only the stable database semconv names.
+    expect(span.attributes['db.system.name']).toBe('postgresql');
+    expect(span.attributes['db.namespace']).toBe('appdb');
     expect(isHrTimeOnOrAfter(span.endTime, span.startTime)).toBe(true);
     expect(isHrTimeNonNegative(span.duration)).toBe(true);
     expect(span.startTime).toEqual(orig.startTime);
     expect(span.endTime).toEqual(orig.endTime);
     expect(span.duration).toEqual(orig.duration);
     expect(span.resource).toBe(orig.resource);
-    expect(span.instrumentationLibrary).toEqual(orig.instrumentationLibrary);
+    expect(span.instrumentationScope).toEqual(orig.instrumentationScope);
     expect(span.spanContext()).toEqual(orig.spanContext());
   });
 
@@ -331,7 +332,7 @@ describe('tracing SQL statement redaction', () => {
     const exported = mem.getFinishedSpans();
     expect(exported).toHaveLength(4);
     expect(exported[1].attributes).toEqual({});
-    expect(exported[1].instrumentationLibrary.name).toBe(
+    expect(exported[1].instrumentationScope.name).toBe(
       '@opentelemetry/instrumentation-pg',
     );
     expect(exported[2].events.some((e) => e.name === 'exception')).toBe(true);
@@ -341,9 +342,13 @@ describe('tracing SQL statement redaction', () => {
     for (const span of exported) {
       expect(span.status.code).toBe(SpanStatusCode.ERROR);
       expect(span.status.message).toBeUndefined();
+      // instrumentation-pg 0.76 records only a generic exception.message on
+      // its own spans, with no exception.type, so only the other spans keep one.
+      const pgSpan =
+        span.instrumentationScope.name === '@opentelemetry/instrumentation-pg';
       for (const ev of span.events) {
         if (ev.name === 'exception') {
-          expect(ev.attributes?.['exception.type']).toBeDefined();
+          if (!pgSpan) expect(ev.attributes?.['exception.type']).toBeDefined();
           expect(ev.attributes).not.toHaveProperty(['exception.message']);
           expect(ev.attributes).not.toHaveProperty(['exception.stacktrace']);
         }
@@ -385,7 +390,7 @@ describe('tracing SQL statement redaction', () => {
     expect(exported).toHaveLength(2);
     const pgSpan = exported[0];
     const synthSpan = exported[1];
-    expect(String(pgSpan.attributes['db.statement'])).toContain(
+    expect(String(pgSpan.attributes['db.query.text'])).toContain(
       'alice@example.com',
     );
     expect(synthSpan.attributes['db.query.text']).toBe('SELECT 1');
@@ -443,7 +448,7 @@ describe('tracing SQL statement redaction', () => {
 
       const exported = mem.getFinishedSpans();
       expect(exported).toHaveLength(1);
-      expect(String(exported[0].attributes['db.statement'])).toContain(
+      expect(String(exported[0].attributes['db.query.text'])).toContain(
         'alice@example.com',
       );
     },
@@ -1023,7 +1028,7 @@ describe('tracing SQL statement redaction', () => {
 
       const exported = mem.getFinishedSpans();
       expect(exported).toHaveLength(1);
-      expect(exported[0].attributes['db.statement']).toBe(
+      expect(exported[0].attributes['db.query.text']).toBe(
         'SELECT * FROM users WHERE email = $1',
       );
       expect(exported[0].attributes).not.toHaveProperty([
@@ -2480,7 +2485,7 @@ describe('tracing SQL statement redaction', () => {
       expect(otlpJson).toContain('cleanup failed');
       expect(otlpJson).toContain('cyclic non-db failure');
       await provider.shutdown();
-    });
+    }, 30000); // PGlite starts in about 1 s alone, and slower when Jest workers run in parallel.
 
     it('redacts GraphQLError wrapping a DB error via originalError while preserving non-DB GraphQLError diagnostics', async () => {
       const { mem, provider } = setupWrappedPipeline();
@@ -2564,4 +2569,95 @@ describe('tracing SQL statement redaction', () => {
       await provider.shutdown();
     });
   });
+});
+
+describe('OpenTelemetry 2 SDK', () => {
+  const ENV_KEYS = [
+    'OTEL_ENABLED',
+    'APSO_TELEMETRY',
+    'OTEL_SERVICE_NAME',
+    'OTEL_SDK_DISABLED',
+    'APSO_TRACE_SQL',
+  ];
+  let savedEnv: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    // Start from no global provider, so the SDK can register its own.
+    api.trace.disable();
+    api.context.disable();
+    api.propagation.disable();
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    api.trace.disable();
+    api.context.disable();
+    api.propagation.disable();
+    jest.dontMock('@opentelemetry/exporter-trace-otlp-http');
+    jest.restoreAllMocks();
+  });
+
+  it('[56.6] exports traces with the OpenTelemetry 2 SDK', async () => {
+    process.env.OTEL_ENABLED = 'true';
+    for (const key of ['APSO_TELEMETRY', 'OTEL_SERVICE_NAME', 'OTEL_SDK_DISABLED', 'APSO_TRACE_SQL']) {
+      delete process.env[key];
+    }
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    // The in-memory exporter stands in for the OTLP exporter. Its shutdown
+    // clears the finished spans, so keep them for the assertions.
+    const mem = new InMemorySpanExporter();
+    jest.spyOn(mem, 'shutdown').mockResolvedValue(undefined);
+
+    let tracingMod: { startTracing: () => void; shutdownTracing: () => Promise<void> } | undefined;
+    let serviceName = '';
+    jest.isolateModules(() => {
+      // [53.10] mocks the SDK for the rest of this file. Load the real one.
+      jest.dontMock('@opentelemetry/sdk-node');
+      jest.doMock('@opentelemetry/exporter-trace-otlp-http', () => ({
+        OTLPTraceExporter: jest.fn().mockImplementation(() => mem),
+      }));
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      tracingMod = require('./tracing');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      serviceName = require('./utils/service-metadata').getServiceName('apso-service');
+    });
+    tracingMod?.startTracing();
+
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.stringContaining(`[otel] tracing enabled (service.name=${serviceName}`),
+    );
+
+    const tracer = api.trace.getTracer('@opentelemetry/instrumentation-pg');
+    const span = tracer.startSpan('pg.query:SELECT appdb', {
+      kind: api.SpanKind.CLIENT,
+      attributes: {
+        'db.system.name': 'postgresql',
+        'db.namespace': 'appdb',
+        'db.statement': "SELECT * FROM users WHERE email = 'alice@example.com'",
+        'db.query.text': "SELECT * FROM users WHERE email = 'alice@example.com'",
+      },
+    });
+    span.end();
+    await tracingMod?.shutdownTracing();
+
+    const exported = mem.getFinishedSpans();
+    const pgSpan = exported.find(
+      (s) => s.instrumentationScope.name === '@opentelemetry/instrumentation-pg',
+    );
+    expect(pgSpan).toBeDefined();
+    expect(pgSpan?.name).toBe('pg.query:SELECT appdb');
+    expect(pgSpan?.resource.attributes['service.name']).toBe(serviceName);
+    expect(pgSpan?.attributes).toHaveProperty(['db.system.name'], 'postgresql');
+    expect(pgSpan?.attributes).not.toHaveProperty(['db.statement']);
+    expect(pgSpan?.attributes).not.toHaveProperty(['db.query.text']);
+    // A fresh load of the SDK and all auto-instrumentations is slow when Jest
+    // workers run in parallel.
+  }, 60000);
 });

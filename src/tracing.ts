@@ -16,7 +16,7 @@ import { NodeSDK, tracing } from '@opentelemetry/sdk-node';
 import type { api, core } from '@opentelemetry/sdk-node';
 import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
-import { Resource } from '@opentelemetry/resources';
+import { resourceFromAttributes } from '@opentelemetry/resources';
 import {
   ATTR_SERVICE_NAME,
   ATTR_SERVICE_VERSION,
@@ -684,8 +684,30 @@ function hasPropagatedDbError(span: ReadableSpan): boolean {
   return false;
 }
 
+/**
+ * The prototype of the SDK span class. @opentelemetry/sdk-trace 2.x does not
+ * export the class, so take the prototype from a span that a provider with no
+ * span processor creates. The always-on sampler makes it a recording span.
+ */
+function getSdkSpanPrototype(): object | undefined {
+  const Provider = tracing?.BasicTracerProvider;
+  const Sampler = tracing?.AlwaysOnSampler;
+  if (typeof Provider !== 'function' || typeof Sampler !== 'function') {
+    return undefined;
+  }
+  try {
+    const provider = new Provider({ sampler: new Sampler() });
+    const span = provider.getTracer('apso-span-prototype').startSpan('prototype');
+    span.end();
+    const proto = Object.getPrototypeOf(span);
+    return proto && proto !== Object.prototype ? proto : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function installDbErrorEventTracker(): void {
-  const spanProto = tracing?.Span?.prototype as
+  const spanProto = getSdkSpanPrototype() as
     | {
         addEvent?: (
           name: string,
@@ -981,7 +1003,7 @@ export function startTracing(): void {
     (process.env.OTEL_SERVICE_NAME || '').trim() ||
     getServiceName('apso-service');
 
-  const resource = new Resource({
+  const resource = resourceFromAttributes({
     [ATTR_SERVICE_NAME]: serviceName,
     ...getIdentityAttributes(),
     ...(pkg.version ? { [ATTR_SERVICE_VERSION]: pkg.version } : {}),

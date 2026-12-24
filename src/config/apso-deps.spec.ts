@@ -318,6 +318,30 @@ describe('apso dependency ranges and lockfile alignment', () => {
   it('[68.1] declares each @apso/crud and @apso/mcp range at or above the CLI minimum', () => {
     const manifest = readJson<PackageManifest>('package.json');
     expect(validateManifest(manifest)).toEqual([]);
+    expect(manifest.dependencies?.['@apso/crud']).toBe('^1.5.0');
+    expect(manifest.dependencies?.['@apso/crud-core']).toBe('^1.3.2');
+    expect(manifest.dependencies?.['@apso/crud-typeorm']).toBe('^1.5.3');
+    const crudRequestMin = parseCaretRange(
+      manifest.dependencies?.['@apso/crud-request'],
+    );
+    expect(crudRequestMin).not.toBeNull();
+    expect(
+      compareVersions(crudRequestMin as Semver, { major: 1, minor: 0, patch: 4 }),
+    ).toBeGreaterThanOrEqual(0);
+    expect(manifest.dependencies?.['@apso/postgrest-request']).toBe('^1.2.4');
+    expect(manifest.dependencies?.['@apso/mcp']).toBe('^0.5.0');
+  });
+
+  it('[56.2] declares the @apso packages that accept NestJS 11 as a peer', () => {
+    const manifest = readJson<PackageManifest>('package.json');
+    const lockfile = readJson<Lockfile>('package-lock.json');
+    const deps = manifest.dependencies ?? {};
+    expect(deps['@apso/crud']).toBe('^1.5.0');
+    expect(deps['@apso/crud-typeorm']).toBe('^1.5.3');
+    expect(deps['@apso/mcp']).toBe('^0.5.0');
+    expect(deps['@apso/logging']).toBe('^0.2.0');
+    expect(validateManifest(manifest)).toEqual([]);
+    expect(validateLockfile(manifest, lockfile)).toEqual([]);
   });
 
   it('[68.2] resolves every @apso/* package in package-lock.json inside its declared range', () => {
@@ -333,16 +357,18 @@ describe('apso dependency ranges and lockfile alignment', () => {
     }
   });
 
-  it('[68.3] resolves @apso/mcp to a 0.3.x version that exports MCP_INTERNAL_AUTH', () => {
+  it('[68.3] resolves @apso/mcp to a 0.5.x version that exports MCP_INTERNAL_AUTH', () => {
     const lockfile = readJson<Lockfile>('package-lock.json');
     const mcpVersion = lockfile.packages?.['node_modules/@apso/mcp']?.version;
-    expect(satisfiesCaretRange(mcpVersion, '^0.3.0')).toBe(true);
+    expect(satisfiesCaretRange(mcpVersion, '^0.5.0')).toBe(true);
     expect(MCP_INTERNAL_AUTH).toBe('APSO_MCP_INTERNAL_AUTH');
   });
 
-  it('[68.5] keeps the @apso/logging range at ^0.1.0', () => {
+  it('[68.5] keeps @apso/crud-request at ^1.0.4, @apso/postgrest-request at ^1.2.4, and @apso/logging at ^0.2.0', () => {
     const manifest = readJson<PackageManifest>('package.json');
-    expect(manifest.dependencies?.['@apso/logging']).toBe('^0.1.0');
+    expect(manifest.dependencies?.['@apso/crud-request']).toBe('^1.0.4');
+    expect(manifest.dependencies?.['@apso/postgrest-request']).toBe('^1.2.4');
+    expect(manifest.dependencies?.['@apso/logging']).toBe('^0.2.0');
   });
 
   it.each([

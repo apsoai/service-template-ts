@@ -9,12 +9,12 @@ Feature: Align @apso/crud and @apso/mcp ranges with CLI minimums
     Given "package.json" lists the service dependencies
     When the dependency validator checks "package.json" against the CLI minimums
     Then the validator accepts the manifest with zero errors
-    And "@apso/crud" is "^1.2.0"
-    And "@apso/crud-core" is "^1.2.0"
-    And "@apso/crud-typeorm" is "^1.2.0"
+    And "@apso/crud" is "^1.5.0"
+    And "@apso/crud-core" is "^1.3.0"
+    And "@apso/crud-typeorm" is "^1.5.0"
     And "@apso/crud-request" starts at or above "1.0.1"
     And "@apso/postgrest-request" is "^1.1.0"
-    And "@apso/mcp" is "^0.3.0"
+    And "@apso/mcp" is "^0.5.0"
 
   @api @critical @positive
   Scenario: [68.2] Resolve every @apso/* package in package-lock.json inside its declared range
@@ -26,10 +26,10 @@ Feature: Align @apso/crud and @apso/mcp ranges with CLI minimums
     And each consumer "@apso/*" dependency resolves upward through nested and ancestor lockfile entries to a version inside its consumer range
 
   @api @critical @positive
-  Scenario: [68.3] Resolve @apso/mcp to a 0.3.x version that supports /mcp/internal
+  Scenario: [68.3] Resolve @apso/mcp to a 0.5.x version that supports /mcp/internal
     Given "package-lock.json" and the installed "@apso/mcp" package are present
     When the test reads the locked "@apso/mcp" version and imports "@apso/mcp"
-    Then the locked "@apso/mcp" version is at least "0.3.0" and less than "0.4.0"
+    Then the locked "@apso/mcp" version is at least "0.5.0" and less than "0.6.0"
     And the exported constant "MCP_INTERNAL_AUTH" from "@apso/mcp" equals "APSO_MCP_INTERNAL_AUTH"
 
   @e2e @critical @positive
@@ -54,7 +54,7 @@ Feature: Align @apso/crud and @apso/mcp ranges with CLI minimums
     When the test reads "@apso/crud-request" and "@apso/postgrest-request" from "package.json"
     Then "@apso/crud-request" equals "^1.0.2"
     And "@apso/postgrest-request" equals "^1.1.0"
-    And "@apso/logging" equals "^0.1.0"
+    And "@apso/logging" equals "^0.2.0"
 
   @api @critical @negative
   Scenario Outline: [68.6] Reject a declared @apso/* range below the CLI minimum

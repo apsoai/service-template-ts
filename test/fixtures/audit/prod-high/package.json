@@ -1,0 +1,9 @@
+{
+  "name": "audit-fixture-prod-high",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Test fixture for [56.7]: a production dependency with a high advisory.",
+  "dependencies": {
+    "lodash": "4.17.20"
+  }
+}

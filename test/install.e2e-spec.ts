@@ -1,5 +1,5 @@
 /**
- * Install E2E: the GraphQL packages resolve with the template's NestJS 10
+ * Install E2E: the GraphQL packages resolve with the template's NestJS 11
  * packages, with no peer dependency override.
  */
 import { spawnSync } from 'child_process';
