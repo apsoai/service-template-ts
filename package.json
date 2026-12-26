@@ -88,7 +88,7 @@
   "devDependencies": {
     "@nestjs/cli": "^11.0.24",
     "@nestjs/schematics": "^11.1.0",
-    "@nestjs/testing": "^11.2.14",
+    "@nestjs/testing": "^11.2.15",
     "@opentelemetry/otlp-transformer": "^0.223.3",
     "@types/express": "^5.0.0",
     "@types/jest": "^29.4.0",
