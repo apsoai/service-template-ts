@@ -89,7 +89,7 @@
     "@nestjs/cli": "^11.0.24",
     "@nestjs/schematics": "^11.1.0",
     "@nestjs/testing": "^11.2.14",
-    "@opentelemetry/otlp-transformer": "^0.223.3",
+    "@opentelemetry/otlp-transformer": "^0.303.0",
     "@types/express": "^5.0.0",
     "@types/jest": "^29.4.0",
     "@types/node": "^18.13.0",
