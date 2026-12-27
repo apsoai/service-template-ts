@@ -22,9 +22,9 @@ const root = path.resolve(__dirname, '..');
 const LONG_TIMEOUT_MS = 600000;
 
 // sha256 of src/app.module.graphql.ts without its import statements, taken
-// from main before #56. The upgrade may change only the imports.
+// from 54e9803 before #56. The upgrade may change only the imports.
 const GRAPHQL_MODULE_BODY_SHA256 =
-  '5b72a192cc8044f9fc12496841b542a00d6623ea27a4a7168b75404e0e0a3551';
+  '9e28f7300abda344ae4641208310c8bf9733641d7cb03f8d403f3179229871c8';
 
 interface Lockfile {
   packages: Record<string, { version?: string }>;
