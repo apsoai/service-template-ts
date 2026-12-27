@@ -30,7 +30,6 @@ const CLI_MINIMUMS: Record<string, string> = {
   '@apso/crud': '1.5.0',
   '@apso/crud-core': '1.3.1',
   '@apso/crud-typeorm': '1.5.2',
-  '@apso/crud-request': '1.0.4',
   '@apso/postgrest-request': '1.2.2',
   '@apso/mcp': '0.3.0',
 };
@@ -321,13 +320,7 @@ describe('apso dependency ranges and lockfile alignment', () => {
     expect(manifest.dependencies?.['@apso/crud']).toBe('^1.5.0');
     expect(manifest.dependencies?.['@apso/crud-core']).toBe('^1.3.2');
     expect(manifest.dependencies?.['@apso/crud-typeorm']).toBe('^1.5.3');
-    const crudRequestMin = parseCaretRange(
-      manifest.dependencies?.['@apso/crud-request'],
-    );
-    expect(crudRequestMin).not.toBeNull();
-    expect(
-      compareVersions(crudRequestMin as Semver, { major: 1, minor: 0, patch: 4 }),
-    ).toBeGreaterThanOrEqual(0);
+    expect(manifest.dependencies?.['@apso/crud-request']).toBeUndefined();
     expect(manifest.dependencies?.['@apso/postgrest-request']).toBe('^1.2.4');
     expect(manifest.dependencies?.['@apso/mcp']).toBe('^0.5.0');
   });
@@ -364,9 +357,9 @@ describe('apso dependency ranges and lockfile alignment', () => {
     expect(MCP_INTERNAL_AUTH).toBe('APSO_MCP_INTERNAL_AUTH');
   });
 
-  it('[68.5] keeps @apso/crud-request at ^1.0.4, @apso/postgrest-request at ^1.2.4, and @apso/logging at ^0.2.0', () => {
+  it('[68.5] omits direct @apso/crud-request and keeps @apso/postgrest-request at ^1.2.4 and @apso/logging at ^0.2.0', () => {
     const manifest = readJson<PackageManifest>('package.json');
-    expect(manifest.dependencies?.['@apso/crud-request']).toBe('^1.0.4');
+    expect(manifest.dependencies?.['@apso/crud-request']).toBeUndefined();
     expect(manifest.dependencies?.['@apso/postgrest-request']).toBe('^1.2.4');
     expect(manifest.dependencies?.['@apso/logging']).toBe('^0.2.0');
   });
@@ -375,7 +368,6 @@ describe('apso dependency ranges and lockfile alignment', () => {
     ['@apso/crud', '^1.2.0'],
     ['@apso/crud-core', '^1.2.0'],
     ['@apso/crud-typeorm', '^1.2.0'],
-    ['@apso/crud-request', '^1.0.2'],
     ['@apso/postgrest-request', '^1.1.0'],
     ['@apso/mcp', '^0.2.0'],
   ])(
