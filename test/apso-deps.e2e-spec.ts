@@ -134,6 +134,8 @@ describe('Apso dependencies verification (e2e)', () => {
         '--',
         '--testPathIgnorePatterns=/node_modules/',
         '--testPathIgnorePatterns=apso-deps\\.e2e-spec\\.ts$',
+        // The outer run already runs the slow storage test.
+        '--testPathIgnorePatterns=/storage\\.e2e-spec\\.ts$',
       ]);
       expectSuccess(e2e, 'npm run test:e2e');
     },
