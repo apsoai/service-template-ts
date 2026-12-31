@@ -87,7 +87,8 @@ src/
   autogen/            GENERATED, never edit
     <Entity>/         <Entity>.entity.ts .service.ts .controller.ts .module.ts, dtos/
     enums.ts index.ts
-  extensions/         your code (create when needed)
+  extensions/         your code
+    storage/          signs the application token for Apso file storage
   guards/             generated auth + scope guards (appears after generate)
   app.module.rest.ts  register extension modules here
   migrations/         appears after apso migrate

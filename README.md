@@ -153,6 +153,64 @@ The `apiType` key in `.apsorc` sets the API that the service serves. `src/main.t
 - Apollo writes `src/schema.gql` only in local development. On Lambda, and when `NODE_ENV` is `production` or `test`, the schema stays in memory. The file is in `.gitignore`.
 - Generated GraphQL modules use `@ptc-org/nestjs-query-graphql`, `@ptc-org/nestjs-query-typeorm` and `@ptc-org/nestjs-query-core` (major 7). The older `@nestjs-query/*` packages support only NestJS 8, and this template uses NestJS 10.
 
+## File storage
+
+Declare the buckets in `.apsorc`:
+
+```json
+{
+  "storage": {
+    "buckets": [{ "name": "documents", "public": false, "versioning": true }]
+  }
+}
+```
+
+The Apso storage API holds the files. Your service signs a token for one user and one tenant, and the token is valid for 300 seconds. The function is `createStorageToken` in `src/extensions/storage/storage-token.ts`.
+
+Authenticate the user first. Take the subject and the tenant from the verified session, never from the request body or query. If your service has no tenants, pass `'default'`.
+
+```ts
+// src/extensions/documents/documents.service.ts
+import { Injectable } from '@nestjs/common';
+import { createStorageToken } from '../storage/storage-token';
+
+@Injectable()
+export class DocumentsService {
+  // session is request.auth, which the generated auth guard sets
+  async download(
+    session: { userId: string; organizationId: string },
+    file: { bucketId: string; objectId: string; versionId: string },
+  ) {
+    const { APSO_WORKSPACE_ID, SERVICE_ID, APSO_ENVIRONMENT } = process.env;
+    const tenantId = session.organizationId;
+    const token = await createStorageToken({ subject: session.userId, tenantId });
+    const url =
+      `${process.env.STORAGE_API_URL}/workspaces/${APSO_WORKSPACE_ID}/services/${SERVICE_ID}` +
+      `/environments/${APSO_ENVIRONMENT}/tenants/${tenantId}/storage/buckets/${file.bucketId}` +
+      `/objects/${file.objectId}/versions/${file.versionId}/download`;
+    return fetch(url, { headers: { Authorization: `ApsoApplication ${token}` } });
+  }
+}
+```
+
+- The platform sets `APSO_WORKSPACE_ID`, `SERVICE_ID`, `APSO_ENVIRONMENT` and `APSO_STORAGE_SIGNING_KEY` on a deployed service. The first three give the path segments.
+- You supply the base URL of the Apso storage API and the bucket ID. This example reads the URL from `STORAGE_API_URL`, a variable that you define.
+- Check that the user can read the file before you sign. The storage API checks only the token and its tenant.
+- Deploy the service after you enable storage, and after each rotation of the signing key. The new key applies on that deploy.
+
+### Tested versions
+
+| Component | Version |
+| --- | --- |
+| Template commit base | `14f7817` |
+| `@apso/cli` | 2.2.1 |
+| NestJS | 11.2.14 |
+| `jose` | 5.10.0 |
+| Node.js | 22.23.2 and 24.24.0 |
+| Storage contract | `apso-platform-server` commit `f51a828c` |
+
+`npm run test:e2e -- --testPathPattern=storage.e2e-spec` repeats the test. Set `APSO_CLI_PACKAGE` to test a different CLI version. These versions of the CLI do not validate the `storage` block.
+
 ## Project Structure
 
 ```
